@@ -719,13 +719,13 @@ impl L {
     pub fn double_tap(&self) -> &'static str { t!(self.0, "双击", "Double tap") }
     pub fn hotkey_hold_hint(&self) -> &'static str {
         t!(self.0,
-           "长按遥控器时按住这个快捷键不放，松手才松开 —— 对应第三方语音输入工具的「按住说话」。注意 Fn 是硬件级的，合成不出去；单独的修饰键能发出事件，但改不了系统全局修饰位，那个工具认不认只能实测，想稳就用普通组合键。",
-           "On a long press, this hotkey is held down until you release — matching a third-party voice tool's push-to-talk. Note: Fn is hardware-level and can't be synthesized; a lone modifier fires an event but doesn't change the global modifier state, so whether a tool accepts it can only be tested. For reliability, use a normal key combo.")
+           "长按遥控器时按住这个快捷键不放，松手才松开 —— 对应第三方语音输入工具的「按住说话」。选一个单独的修饰键（如右 Option）时，麦克风键会在硬件层直接变成它，系统收到的和你按键盘完全一样 —— 只认硬件按键的工具就靠这条路。选组合键则由应用合成按键，只对接受软件合成按键的工具有效；Fn 合成不出去。",
+           "On a long press, this hotkey is held down until you release — matching a third-party voice tool's push-to-talk. Pick a lone modifier (e.g. Right Option) and the mic key is remapped to it at the hardware level, indistinguishable from your keyboard — tools that only accept hardware keys need this. A key combo is synthesized by the app instead and only works with tools that accept synthetic keys; Fn can't be synthesized.")
     }
     pub fn hotkey_tap_hint(&self) -> &'static str {
         t!(self.0,
-           "短按遥控器时敲一下这个快捷键 —— 对应第三方语音输入工具的「按一下开始、再按一下结束」。注意 Fn 是硬件级的，合成不出去；单独的修饰键能发出事件，但改不了系统全局修饰位，那个工具认不认只能实测，想稳就用普通组合键。",
-           "On a short press, this hotkey is tapped once — matching a third-party voice tool's tap-to-start, tap-to-stop. Note: Fn is hardware-level and can't be synthesized; a lone modifier fires an event but doesn't change the global modifier state, so whether a tool accepts it can only be tested. For reliability, use a normal key combo.")
+           "短按遥控器时敲一下这个快捷键 —— 「单击」对应工具的「按一下开始、再按一下结束」，「双击」对应「双击开始、单击结束」。选一个单独的修饰键（如右 Option）时，麦克风键会在硬件层直接变成它，系统收到的和你按键盘完全一样 —— 只认硬件按键的工具就靠这条路；这时「双击」要你在遥控器上快速按两下。选组合键则由应用合成按键，只对接受软件合成按键的工具有效；Fn 合成不出去。",
+           "On a short press, this hotkey is tapped — \"Single tap\" matches a tool's tap-to-start, tap-to-stop; \"Double tap\" matches double-tap-to-start, tap-to-stop. Pick a lone modifier (e.g. Right Option) and the mic key is remapped to it at the hardware level, indistinguishable from your keyboard — tools that only accept hardware keys need this; in that case \"Double tap\" means pressing the remote key twice quickly. A key combo is synthesized by the app instead and only works with tools that accept synthetic keys; Fn can't be synthesized.")
     }
     pub fn dictate_hold_hint(&self) -> &'static str {
         t!(self.0,

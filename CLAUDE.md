@@ -983,3 +983,82 @@ cargo run --release -p firevibe-core --example micdot -- switch  # 切默认输�
 - **开麦模型已定案（用户 2026-12-13）：原厂 0x0421 = Hot，副厂 0x0425 = PTT。** 代码按此：原厂凭 PID 直接判 Hot
   不探测；其它 PID 走探测（3 轮干净 0 帧才判 PTT）；手选永远优先。文件里早先「这台是 PTT」的记录都是副厂那台。
 
+
+## ★★★ 麦克风键 → 第三方语音输入工具：完整链路（2026-12-13 通读定稿）
+
+这条链路以前零散改过很多次、文档里好几处互相矛盾。下面是**按代码现状**写的权威版本，
+以后改这块先对着它看；改了行为就改这里。涉及文件：`core/src/{hidremap,tap,runtime,voice,audio}.rs`、
+`core/src/config.rs::mic_remap_key`、`ui/src/editor.rs`（动作编辑器）。
+
+### 0. 前提：开麦模型
+- **原厂 0x0421 = Hot**（主机写 `MIC_ON=[F2,01,01]` 才出流、跟按键无关、`[F2,00]` 关），
+  **副厂 0x0425 = PTT**（只在实体麦克风键按住期间出流，`MIC_ON` 无害也无用）。用户 2026-12-13 定案。
+- 代码：`Config::is_factory_remote()`（VID/PID 等于出厂那台）→ runtime 读线程起来时直接把
+  `mic_model` 钉成 `Hot`，**不探测**；其它 PID 走探测（写 MIC_ON 成功才开 1.5s 窗口、窗口里有按键作废、
+  连 3 轮干净 0 帧才判 PTT、写失败保持 Unknown）。设置页手选永远优先。
+- 模型只影响三件事：PTT 跳过「自愈关麦」和「闲时断链」；PTT 才跑「隐式按住会话」；编辑器在 PTT 上
+  收起麦克风键短按槽和其它键的语音动作。**两派都照常发 MIC_ON + 每秒 keepalive**（对 PTT 无害）。
+
+### 1. 按下麦克风键后，系统里同时走两条并行通路
+遥控器发 Consumer page `AC Search (0x0C/0x0221)`。我们**没有独占**设备（独占要 root），所以：
+
+**通路 A · 系统自己的 HID 事件系统**（给第三方工具用的那一条）
+- `hidremap` 用 `hidutil property --set UserKeyMapping` 下发**全局**映射
+  `Src 0xC00000221 → Dst 0x7000000Ex`（右 Option 等纯修饰键）。全局是为了唤醒那一下也命中
+  （按设备映射对断开重连后的设备失效）；源 usage 普通键盘不发，没有误伤面。
+  **合并写**：先 `--get` 读回现有数组，只换/删我们那条，用户自己的 Caps→Esc 保留。
+- 映射命中后系统产生的是**硬件来源的 flagsChanged**（pid=0、无合成标记），和真按键盘无法区分 ——
+  **只认硬件按键的第三方语音工具就靠这一步**（合成事件无论怎么对齐都带 `0x20000000` 合成标记，它不认）。
+- 映射没命中（没配纯修饰键 / 下发失败）时系统把它翻成 NX 键码 `0xb1` → Spotlight。
+  `tap.rs` 的 CGEventTap **无条件吞 0xb1**（不看连没连，因为唤醒那一下 connected 必为 false）。
+  tap 只订阅 keyDown/keyUp/systemDefined，**不碰 flagsChanged**，所以通路 A 的修饰键畅通无阻。
+- 映射的目标**从动作配置推导**（`Config::mic_remap_key()`：当前方案里麦克风键任一槽配了
+  `VoiceHotkey` 且 `mods` 为空且 key 是修饰键），不做独立设置项。重下时机：`Runtime::start()` 连上
+  那一刻（抢唤醒那一下）、`save()`、方案切换（profile_gen 变化）、绑定变化；`stop()` 清，
+  `stop_light()`（重连）**不**清。
+
+**通路 B · 我们自己的 hidapi 读线程**（音频那半边）
+- 三个 collection 全开，报文汇到主循环按 report id 处理。看到 AC Search 按下 → `Slot::Mic` →
+  当前方案的动作。预置 Vibe 方案：短按空、长按 `VoiceHotkey rightoption hold`。
+- `long_fires_on_press()`：长按配了、短按为空 → **按下即触发长按动作**，不等 `long_press_ms`
+  （不然开头那截话丢在闸门外）。短按也配了东西就只能等阈值 —— 这时第三方工具已经收到硬件键开始录了，
+  我们晚几百毫秒才切输入设备，开头必丢。**麦克风键配语音就让短按空着。**
+- `dispatch()` 的 `VoiceHotkey` 分支判 `via_hw`（= 纯修饰键且就是当前映射目标）：
+  - via_hw：**只做音频闸门，绝不合成按键**（硬件事件已经进系统了，再合成一份它不认、还会把它的
+    热键状态机搞乱）。`hold`：按下 `gate_voice(on)`、松开 `gate_voice(off)`；`tap`：每按一下翻一次；
+    **`double`：按工具的「双击开始、单击结束」走** —— 没送流时第一下不动、400ms 内第二下才开，
+    送流中任何一下都是关（`hw_double_press`，2026-12-13 修：以前每按一下翻一次，和工具正好反着）。
+  - 非 via_hw（组合键）：合成 key_down/key_up（hold）、key_stroke（tap）、两下 stroke（double）。
+    hold 的松开保证至少按住 `MIN_HOLD=1s`（工具按时长分「按住说话」和「单击」），差的那段**在别的线程等**
+    （`key_up_after_min_hold`，2026-12-13 修：以前在 HID 读线程里睡，一次快速点按堵住读循环 1 秒）。
+- `gate_voice(on)`（`wait=true`，同步）：`sink.set_passing(true)` → `status.mic_on=true` →
+  `auto_switch_input` 开着就把**系统默认输入切到 FireVibe Mic 并等到生效**（`set_default_input_and_wait`，
+  实测 3~13ms），记下原设备到 `prev` 和 `settings.prev_input_id`（被强杀时下次启动 `recover_input` 还原）。
+  会话代数 `VOICE_SESSION` 防 400ms 内连按两下时第一次 off 醒来把第二次会话切回真麦。
+- 主循环下一圈看到 `mic_on` 翻转 → `dev.write(MIC_ON)`，之后每秒 keepalive。**写一律看返回值。**
+- 音频 `0xF0` 报文（81B，Opus 16k/20ms）→ `dec.decode` → `sink.push_pcm` → ring（250ms）→
+  cpal 输出流（**按需开**，`passing` 为真才开、关后 3s 宽限，见「黄点」那节）→ FireVibe Mic 的输入侧 →
+  第三方工具从「默认输入」读到。读循环每圈**抽干** hidapi 缓冲（0 超时连读），不然音频越积越晚。
+- 松开：`held` 里长按已触发 → `dispatch(down=false, long=true)` → `gate_voice(off)`：
+  `passing=false`、`mic_on=false`（主循环发 `MIC_OFF`）、**后台线程 400ms 后**把默认输入切回 `prev`
+  （工具收尾有延时，立刻切会截掉尾音）；`ensure_off_loopback` 兜底不把默认留在虚拟声卡上。
+- 读线程退出（断链/stop）：`active`/`held` 里按住中的键按状态补松开、隐式会话收掉、`MIC_OFF`。
+
+### 2. 唤醒那一下（按下报文落在我们连上之前）
+- **PTT**：音频来了却没见过按下 = 用户正按着 → 连续 3 帧后 `implied_session(on)`（只认长按槽的
+  VoicePtt / hold VoiceHotkey / hold Dictate；via_hw 同样不合成）。收针：麦克风键**松开事件**直接收
+  （直接信号优先），「音频停 400ms」兜底（按下丢了松开也可能丢），`IMPLIED_MAX=120s` 硬上限。
+- **Hot**：没发过 MIC_ON 就没有音频，无从推断。这一下工具会被硬件键唤起、听的是真麦，我们什么都
+  不做；用户得再按一次。原厂不自己断链，只有「闲时自动断链」后第一下会这样 —— **已知限制，未修**。
+  （想修要在连上时读一次 Input report 当前状态，沙箱里无法验证，别盲改。）
+
+### 3. 改不了的两个竞速（知道就行，别再花时间）
+- 通路 A 与通路 B 谁先到不确定。工具收到硬件键就开麦，我们随后几毫秒才把默认输入切过去 ——
+  它跟不跟默认设备切换走取决于那个工具。把默认输入常驻 FireVibe Mic 能根治，但那是产品决定（用户真麦被藏）。
+- 工具按**时长**区分按住/单击；via_hw 时时长是物理的，我们管不了。
+
+### 4. 判据与别踩
+- `hidutil property --get UserKeyMapping` 应有 Src `0xC00000221` → Dst `0x7000000E6`（右 Option）。
+- 编辑器「第三方语音输入」的提示现在是：**纯修饰键 = 硬件层（只认硬件键的工具靠它）**，组合键 = 合成
+  （只对接受合成按键的工具有效）。以前那句「单独修饰键改不了全局修饰位、想稳就用组合键」是**反的**，已删。
+- `implied_session` 上面那段「必须补合成按键」的旧注释也是反的，已改；代码一直是「via_hw 不合成」。

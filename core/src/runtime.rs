@@ -2153,10 +2153,15 @@ impl Runtime {
 /// 按住时才吐音频**，所以「音频来了而我们没见过按下」= 用户此刻正按着。
 /// 用这个事实替他把会话开起来，第一下按住就能直接说话，不用再按第二下。
 ///
-/// 不走 dispatch：它的 via_hw 分支假设「硬件按下事件已经进了系统」，而隐式
-/// 场景里那一下要么被 tap 吞了、要么以原始键码漏走了，第三方工具什么都没
-/// 收到，必须补合成按键（豆包实测认合成修饰键）。就算 hidremap 赢了竞速、
-/// 硬件事件也到了，重复一份合成 down/up 对修饰键无害。
+/// 不走 dispatch：dispatch 还管统计、长按/短按判定那些，这里只要「把会话开/关」。
+///
+/// ⚠️ 走硬件层映射的键**绝不补合成**（和 dispatch 的 via_hw 分支一致）：映射自
+/// 2026-08-31 起是**全局**的，常驻事件系统、对之后接入的设备同样生效，所以唤醒的
+/// 那一下按键到达系统时已经被转成硬件来源的修饰键、第三方工具已经收到了。再合成
+/// 一份它不认（只认硬件来源），还会把它的热键状态机搞乱。这里只负责音频那半边：
+/// 开闸、切默认输入、让主循环发 MIC_ON。
+/// （早先映射按设备下发时，唤醒那一下确实会漏成原始键码，那时这里补过合成 ——
+/// 那个前提已经不成立了，别照旧注释改回去。）
 fn implied_session(
     cfg: &Arc<RwLock<Config>>,
     status: &Arc<Status>,
@@ -2199,8 +2204,7 @@ fn implied_session(
                 let _ = inj.key_down(&act.key, &act.mods);
                 format!("第三方语音输入 · {}（合成）", act.key)
             } else {
-                hold_long_enough(&act.key);
-                let _ = inj.key_up(&act.key, &act.mods);
+                let _ = key_up_after_min_hold(inj, &act.key, &act.mods);
                 "松开".into()
             }
         }
@@ -2321,17 +2325,38 @@ fn dispatch(
             && crate::hidremap::usage_of(&act.key).is_some()
             && cfg.read().mic_remap_key().as_deref() == Some(act.key.as_str());
         let hold = act.arg == "hold";
+        let dbl = act.arg == "double";
         // 同上：发快捷键的同时把音频送进虚拟声卡、把系统默认输入切过去
-        if let Some(sink) = voice.lock().clone() {
-            let on = if hold { down } else { !sink.passing() };
-            if hold || down {
-                gate_voice(cfg, status, &sink, prev, on, true);
+        let sink = voice.lock().clone();
+        if let Some(sink) = &sink {
+            if hold {
+                gate_voice(cfg, status, sink, prev, down, true);
+            } else if down {
+                // ⚠️ 硬件层 + 双击：硬件事件是「按一下 = 一次单击」，第三方工具那边
+                // 「双击开始、单击结束」—— 我们的音频闸门必须照**同一套**规则走，不能
+                // 每按一下翻一次。否则第一下它没开、我们开了；第二下它开了、我们关了，
+                // 整段录音它听的都是真麦。合成路径不受影响：双击是我们自己敲两下的。
+                let on = if via_hw && dbl {
+                    match hw_double_press(sink.passing()) {
+                        Some(on) => on,
+                        None => {
+                            return format!("第三方语音输入 · {}（硬件层，双击的第一下）", act.key)
+                        }
+                    }
+                } else {
+                    !sink.passing()
+                };
+                gate_voice(cfg, status, sink, prev, on, true);
             }
         }
         if via_hw {
             // 音频照旧送进虚拟声卡，按键交给设备层映射
             return if hold && !down {
                 "松开".into()
+            } else if sink.is_none() {
+                // 工具照样会被硬件键唤起，只是听的是电脑麦克风 —— 要说清楚，
+                // 不然界面显示「成功」、用户对着遥控器说却没字出来
+                format!("第三方语音输入 · {}（硬件层；语音链路未建立，工具听的是电脑麦克风）", act.key)
             } else {
                 format!("第三方语音输入 · {}（硬件层）", act.key)
             };
@@ -2344,8 +2369,9 @@ fn dispatch(
                 // 松开前保证至少按住了 MIN_HOLD —— 豆包按「按住时长」判断是
                 // 「按住说话」还是「单击」，太短会被当成单击，于是它开了个
                 // 长录音会话却不收音。参考实现也是这么兜的。
-                hold_long_enough(&act.key);
-                inj.key_up(&act.key, &act.mods)
+                // 这段跑在 HID 读线程里，补时长的等待丢到别的线程去 ——
+                // 不然一次快速点按会把读循环堵住最多 1 秒，期间按键、音频、关麦全排队。
+                key_up_after_min_hold(inj, &act.key, &act.mods)
             }
         } else if down {
             // double：双击开、单击关 —— 豆包的默认设置就是这种
@@ -2976,6 +3002,17 @@ mod http_tests {
     use super::is_mdns_url;
 
     #[test]
+    fn hw_double_press_follows_double_to_start_single_to_stop() {
+        // 没在送流：第一下不动闸门，紧接着的第二下才开
+        assert_eq!(super::hw_double_press(false), None);
+        assert_eq!(super::hw_double_press(false), Some(true));
+        // 送流中：任何一下都是结束，且清掉双击状态
+        assert_eq!(super::hw_double_press(true), Some(false));
+        // 结束后再按一下又是「第一下」
+        assert_eq!(super::hw_double_press(false), None);
+    }
+
+    #[test]
     fn detects_mdns_http_hosts() {
         assert!(is_mdns_url("http://ble-remote.local/api/status"));
         assert!(is_mdns_url("HTTPS://BLE-REMOTE.LOCAL:8443/path"));
@@ -3053,6 +3090,53 @@ fn hold_long_enough(key: &str) {
             std::thread::sleep(MIN_HOLD - held);
         }
     }
+}
+
+/// 松开合成的热键，但保证从 `mark_hold` 起至少按住了 MIN_HOLD。
+/// 不够的那段**不在调用线程上睡**：差多少就起个线程等多少再 key_up。
+/// 调用方（HID 读线程）立刻返回，读循环不被堵住。
+fn key_up_after_min_hold(inj: &Arc<dyn Injector>, key: &str, mods: &[String]) -> Result<()> {
+    let remaining = hold_marks()
+        .lock()
+        .remove(key)
+        .and_then(|t0| MIN_HOLD.checked_sub(t0.elapsed()))
+        .filter(|d| !d.is_zero());
+    match remaining {
+        None => inj.key_up(key, mods),
+        Some(d) => {
+            let inj = inj.clone();
+            let key = key.to_string();
+            let mods = mods.to_vec();
+            std::thread::spawn(move || {
+                std::thread::sleep(d);
+                if let Err(e) = inj.key_up(&key, &mods) {
+                    eprintln!("[hotkey] 补时长后松开 {key} 失败：{e}");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+/// 硬件层映射 + 「双击」模式下，这一下按键该不该动音频闸门。
+///
+/// 规则和第三方工具的「双击开始、单击结束」对齐：
+/// · 正在送流 → 任何一下都是「结束」→ `Some(false)`
+/// · 没在送流、上一下在 `HW_DOUBLE_WINDOW` 内 → 这是双击的第二下 → `Some(true)`
+/// · 没在送流、上一下太久以前或没有 → 这是双击的第一下，闸门不动 → `None`
+/// 窗口取 400ms：常见桌面双击阈值，比它慢的两下工具那边也不会当成双击。
+fn hw_double_press(passing: bool) -> Option<bool> {
+    const HW_DOUBLE_WINDOW: Duration = Duration::from_millis(400);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if passing {
+        *LAST.lock() = None;
+        return Some(false);
+    }
+    let mut last = LAST.lock();
+    let now = Instant::now();
+    let second = last.is_some_and(|t| now.duration_since(t) < HW_DOUBLE_WINDOW);
+    *last = if second { None } else { Some(now) };
+    second.then_some(true)
 }
 
 /// 双击：豆包默认「双击触发键开始长录音、单击结束」
