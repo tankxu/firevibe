@@ -961,3 +961,21 @@ cargo run --release -p firevibe-core --example micdot -- switch  # 切默认输�
   `grep FireVibe` 直接判负 —— 差点把一次成功的切换判成失败。
 - **失败路径要有日志**。连不上、语音链路建不起来，以前全都只写进界面，
   stderr 一片空白 —— 这是这一晚花掉最多时间的原因。
+
+## 2026-12-13 全面梳理（见 docs/REVIEW-2026-12-13.md）
+
+一轮通读全部代码的审查 + 修复，清单和「等你拍板」的事都在那份文档里。几条以后会反复用到的：
+
+- **在 Claude Code 沙箱里构建**：`safe-build` 的 `sandbox-exec` 不能嵌套，直接 `cargo … --offline`
+  即可（沙箱本身只放 crates.io）。gpui 的 metal 着色器要一个 `xcrun` 垫片：把 `metal`/`metallib`
+  指到 `/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-*/Metal.xctoolchain/usr/bin/`，
+  并给 `metal` 加 `-fmodules-cache-path=<可写目录>`（默认缓存在 `/var/folders` 下，沙箱不可写）。
+  垫片不进仓库。磁盘满的时候先删 `target/debug`（1.6G，可重建），用 `cargo check --release` 复用 release 的依赖元数据。
+- **hidremap 现在是合并写**：`apply/clear` 先 `hidutil --get` 读回现有全局映射，只动 Src `0xC00000221` 那条。
+  别再写成整体覆盖 —— 那会抹掉用户自己的 Caps→Esc 之类。
+- **所有 `try_recv` 的后台通道都要处理 `Disconnected`**（`ui/src/main.rs::poll_rx`）。线程 panic 后
+  receiver 停在 `Some` 就是永久闩锁，这个坑一共踩过六处。
+- **「测试」按钮对按住类动作一律 2 秒后补松开**（`release_action`），新加按住类动作记得归到那个 match 里。
+- **读线程退出路径会给按住中的键补松开**。新加「需要配对松开」的状态时，确认它在 `dispatch(k,false,..)` 里能被收掉。
+- 原厂到底是 Hot 还是 PTT：代码按 0.2.6 钉成 Hot，本文件第四节的实测记录说 PTT。**没定案**，手选优先。
+

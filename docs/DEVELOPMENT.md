@@ -199,8 +199,9 @@ firectl --linkcheck    # 读某个 collection 30 秒数报文。**不走 Runtime
 - **遥控器待机耗电**：睡着 ≠ 断开，链路挂着它就得持续应答。`Settings.idle_sleep_min`
   （默认 30 分钟）到点会调 `btlink::disconnect()` 主动断链让它真睡，按键即醒、自动重连。
   手动断用 `firectl --disconnect`。PTT（仿品）那派自己会断链省电，这项对它跳过。
-- 「检查更新」需要在设置里配一个 JSON 清单地址（`settings.update_endpoint`），
-  格式 `{"version":"0.2.0","url":"...","notes":"..."}`；没配就显示「未配置更新源」。
+- 「检查更新」默认查 GitHub Releases 的 `/releases/latest`；也可以在配置里填一个自定义
+  JSON 清单地址（`settings.update_endpoint`），格式 `{"version":"0.2.0","url":"...","notes":"..."}`。
+  版本号比较会先去掉 `-beta.1` 这类后缀再按数字段比。
 
 ## 附：Fire TV 遥控器的 PID 名单（从固件里挖的）
 
