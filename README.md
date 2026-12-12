@@ -11,6 +11,8 @@
 
 **[⬇︎ 下载最新版](https://github.com/tankxu/firevibe/releases/latest)** · macOS 12+ · Apple Silicon
 
+[![CI](https://github.com/tankxu/firevibe/actions/workflows/ci.yml/badge.svg)](https://github.com/tankxu/firevibe/actions/workflows/ci.yml)
+
 <img src="design/shots/screen-main.png" width="860" alt="FireVibe 主界面">
 
 </div>

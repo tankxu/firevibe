@@ -7,9 +7,12 @@ name: Release
 #
 # 没有 Developer ID 证书，所以走 ad-hoc 签名 + 构建溯源证明（见 attest 步骤）。
 
+# tag 规则（见 CLAUDE.md「发布」）：app = vX.Y.Z（正式 Release，带 app + firectl），
+# CLI = cli-vX.Y.Z（只带 firectl，发 --prerelease —— 应用的更新检查走 /releases/latest，
+# 那个接口会忽略预发布，CLI 单独发不会把它顶掉）。
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'cli-v*']
   workflow_dispatch:
     inputs:
       tag:
@@ -75,10 +78,17 @@ jobs:
 
       # package.sh 内部会 cargo build --release、生成图标、组装 .app、
       # 编译 Swift 辅助程序、codesign（无证书时自动退回 ad-hoc）
-      - name: 打包 FireVibe.app
+      - name: 打包 FireVibe.app + firectl
         env:
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'   # audiopus_sys 内嵌的 libopus 声明的最低版本过老
         run: ./package.sh
+
+      # firectl 单独给个稳定的 identifier 再 ad-hoc 签一次（package.sh 只签 app bundle）。
+      # ⚠️ ad-hoc 的 DR 仍是 cdhash，每个版本都要重新加进「输入监控」—— 发布说明里写明。
+      - name: 签 firectl（ad-hoc，稳定 identifier）
+        run: |
+          codesign --force --sign - --identifier com.tankxu.firectl target/release/firectl
+          codesign -dv target/release/firectl 2>&1 | grep -E 'Identifier|TeamIdentifier' | sed 's/^/  /'
 
       - name: 读取版本号
         id: ver
@@ -87,13 +97,21 @@ jobs:
           [ -n "$V" ] || { echo "::error::读不到版本号"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "zip=FireVibe-$V-macos-arm64.zip" >> "$GITHUB_OUTPUT"
+          echo "cli=firectl-$V-macos-arm64.zip" >> "$GITHUB_OUTPUT"
+          # tag 和 Cargo.toml 的版本号必须一致 —— 两边各说各话出过事（包自称 0.1.2-beta.1，更新检查拿 0.1.3 比）
+          case "$GITHUB_REF_NAME" in
+            v*|cli-v*)
+              T=${GITHUB_REF_NAME#cli-}; T=${T#v}
+              [ "$T" = "$V" ] || { echo "::error::tag $GITHUB_REF_NAME 和 Cargo.toml 版本 $V 不一致"; exit 1; } ;;
+          esac
 
+      # 必须用 ditto，zip 会破坏签名
       - name: 压缩产物
         run: |
-          cd target
-          ditto -c -k --keepParent --sequesterRsrc FireVibe.app "../${{ steps.ver.outputs.zip }}"
-          cd ..
+          ditto -c -k --keepParent --sequesterRsrc target/FireVibe.app "${{ steps.ver.outputs.zip }}"
+          ditto -c -k --sequesterRsrc target/release/firectl "${{ steps.ver.outputs.cli }}"
           shasum -a 256 "${{ steps.ver.outputs.zip }}" | tee "${{ steps.ver.outputs.zip }}.sha256"
+          shasum -a 256 "${{ steps.ver.outputs.cli }}" | tee "${{ steps.ver.outputs.cli }}.sha256"
 
       # 没有 Developer ID 的替代方案：GitHub 出具的构建溯源证明。
       # 它把「这个二进制」和「哪个 commit、哪条 workflow、哪次运行」用 Sigstore 绑死，
@@ -103,7 +121,9 @@ jobs:
       - name: 生成构建溯源证明
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: ${{ steps.ver.outputs.zip }}
+          subject-path: |
+            ${{ steps.ver.outputs.zip }}
+            ${{ steps.ver.outputs.cli }}
 
       - name: 上传构件
         uses: actions/upload-artifact@v7
@@ -112,14 +132,18 @@ jobs:
           path: |
             ${{ steps.ver.outputs.zip }}
             ${{ steps.ver.outputs.zip }}.sha256
+            ${{ steps.ver.outputs.cli }}
+            ${{ steps.ver.outputs.cli }}.sha256
 
-      - name: 发布 Release
+      - name: 发布 Release（app）
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: |
             ${{ steps.ver.outputs.zip }}
             ${{ steps.ver.outputs.zip }}.sha256
+            ${{ steps.ver.outputs.cli }}
+            ${{ steps.ver.outputs.cli }}.sha256
           body: |
             ## FireVibe ${{ steps.ver.outputs.version }}
 
@@ -128,7 +152,28 @@ jobs:
             验证来源：
             ```bash
             gh attestation verify FireVibe-${{ steps.ver.outputs.version }}-macos-arm64.zip -R ${{ github.repository }}
+            gh attestation verify firectl-${{ steps.ver.outputs.version }}-macos-arm64.zip -R ${{ github.repository }}
             ```
 
             ⚠️ 本应用使用 ad-hoc 签名（无 Apple Developer ID），首次打开需要
             右键 →「打开」，或执行 `xattr -dr com.apple.quarantine FireVibe.app`。
+            `firectl` 同样是 ad-hoc 签名：每换一个版本都要重新把它加进 系统设置 › 输入监控。
+
+      - name: 发布 Release（firectl 预发布）
+        if: startsWith(github.ref, 'refs/tags/cli-v')
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: true
+          files: |
+            ${{ steps.ver.outputs.cli }}
+            ${{ steps.ver.outputs.cli }}.sha256
+          body: |
+            ## firectl ${{ steps.ver.outputs.version }}
+
+            命令行工具单独发布（预发布，不影响应用的「检查更新」）。由 GitHub Actions 在一次性干净环境中构建。
+
+            ```bash
+            gh attestation verify firectl-${{ steps.ver.outputs.version }}-macos-arm64.zip -R ${{ github.repository }}
+            ```
+
+            ⚠️ ad-hoc 签名：每换一个版本都要重新把 firectl 加进 系统设置 › 输入监控。

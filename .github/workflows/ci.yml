@@ -1,0 +1,103 @@
+name: CI
+
+# 日常构建全部在这里跑，不在开发机上。
+#
+# 为什么：本机 `cargo build` 会执行 811 个 crate 的 build.rs / proc-macro，
+# 2026-08-20 的 crates.io 供应链投毒就是从这条路进来的。GitHub runner 是一次性的
+# 干净环境，跑完即焚。开发机只负责写代码和（可选的）离线编译验证。
+#
+# 每次 push / PR 都做：锁定依赖 → check（零 warning）→ test → 完整打包 → 上传产物。
+# 正式发布走 release.yml（按 tag），产物多一步溯源证明。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连续推送只保留最新一次
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 我们三个 crate 零 warning 是硬要求（依赖的 warning 不受影响：cargo 对非 path 依赖加 --cap-lints allow）
+  RUSTFLAGS: -D warnings
+  # audiopus_sys 内嵌的 libopus 声明的 cmake 最低版本过老，runner 上是 CMake 4
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  build:
+    # macos-latest = Apple Silicon，公开仓库免费
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version && cargo --version
+
+      # 缓存依赖的编译产物（只缓存依赖，不缓存我们自己的 crate）。
+      # release profile 是 lto=thin + codegen-units=1，gpui 全量编一次十几分钟，没缓存等不起。
+      - name: 缓存 cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # --locked：Cargo.lock 是唯一权威。攻击者 yank 旧版本逼迫重新解析时会在这里失败，
+      # 而不是静默换成别的版本。
+      - name: 拉取依赖（锁定版本）
+        run: cargo fetch --locked
+
+      - name: 校验 Cargo.lock 未被改动
+        run: |
+          git diff --exit-code Cargo.lock || {
+            echo "::error::cargo fetch 改动了 Cargo.lock —— 依赖解析发生了意外变化，中止"
+            exit 1
+          }
+
+      # 和本地约定一致：测试只跑 release（dev profile 是另一套产物，等于把 gpui 再编一遍）
+      - name: check（含测试目标）
+        run: cargo check --release --workspace --tests --locked
+
+      - name: test
+        run: cargo test --release --workspace --locked
+
+      - name: 确认虚拟声卡驱动在位
+        run: |
+          [ -d driver/prebuilt/FireVibeMic.driver ] || {
+            echo "::error::缺 driver/prebuilt/FireVibeMic.driver —— 产物会没有虚拟声卡"
+            exit 1
+          }
+
+      # package.sh：cargo build --release（复用上面的产物）、图标、组装 .app、
+      # 编 Swift 辅助程序、codesign（runner 没证书 → ad-hoc）、再编 firectl
+      - name: 打包 FireVibe.app + firectl
+        run: ./package.sh
+
+      - name: 压缩产物
+        run: |
+          SHORT=$(git rev-parse --short "$GITHUB_SHA")
+          V=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "name=firevibe-$V-$SHORT-macos-arm64" >> "$GITHUB_ENV"
+          mkdir -p out
+          ditto -c -k --keepParent --sequesterRsrc target/FireVibe.app "out/FireVibe-$V-$SHORT-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc target/release/firectl "out/firectl-$V-$SHORT-macos-arm64.zip"
+          (cd out && shasum -a 256 *.zip | tee SHA256SUMS)
+
+      # 开发构件，14 天后自动清掉。⚠️ ad-hoc 签名：装到本机每次都要重新授权「输入监控」，
+      # 只用来验证改动，正式分发用 release.yml 的产物。
+      - name: 上传构件
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.name }}
+          path: out/
+          retention-days: 14

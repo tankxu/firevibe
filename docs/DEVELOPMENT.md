@@ -4,6 +4,27 @@
 
 ---
 
+## 构建走 GitHub Actions，不走本机
+
+这是公开项目，**编译全部在 GitHub 上做**（`.github/workflows/`）：
+
+| 工作流 | 触发 | 做什么 |
+|---|---|---|
+| `ci.yml` | 每次 push 到 main、每个 PR、手动 | `cargo fetch --locked` → 校验 Cargo.lock 没动 → `check --release --tests`（零 warning）→ `test --release` → `./package.sh` → 上传 `FireVibe-<版本>-<sha>.zip` + `firectl-….zip`（保留 14 天） |
+| `release.yml` | 推 tag `vX.Y.Z`（app）或 `cli-vX.Y.Z`（只发 firectl，预发布）、手动 | 同上，再校验 tag 和 Cargo.toml 版本一致、产出构建溯源证明、创建 Release |
+
+为什么：本机 `cargo build` 会执行 811 个 crate 的 build.rs / proc-macro，2026-08-20 的
+crates.io 供应链投毒就是从这条路进来的。runner 是一次性干净环境，跑完即焚；分发给用户的
+产物不该来自跑过这些代码的开发机。`gh attestation verify <zip> -R tankxu/firevibe` 能验证
+任意一份产物确实由这份公开源码构建而来。
+
+- 日常：改完代码 push，到 Actions 页看结果，要试产物就下 CI 的构件。
+- 发版：改根 `Cargo.toml` 版本号 → 提交 → `git tag vX.Y.Z && git push --tags`，剩下的 release.yml 做。
+- runner 上没有签名证书，产物是 **ad-hoc 签名**：第一次打开要右键「打开」，`firectl` 每换一个版本
+  都要重新加进「输入监控」。想让它用真证书签，要把开发证书（.p12）和密码放进仓库 Secrets 再在
+  工作流里导入 —— 现在没做。
+- 本机要编译验证时，走断网沙箱：`safe-build cargo check --release`（见上级目录 CLAUDE.md）。
+
 ## 跑起来
 
 打成 app（图标、名字、稳定的权限身份都靠它）：

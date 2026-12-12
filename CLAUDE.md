@@ -486,6 +486,11 @@ firectl --mic-listen --no-cmd # 对照组：一条命令都不发，只靠按键
 
 ## 发布（踩过的顺序坑）
 
+**2026-12-13 起编译全部走 GitHub Actions**（用户决定，公开项目）：`.github/workflows/ci.yml` 每次
+push/PR 跑 check/test/package 并上传构件，`release.yml` 按 tag `vX.Y.Z` / `cli-vX.Y.Z` 发 Release。
+本机不再 `cargo build` 分发用的产物；要本地验证就 `safe-build`/离线 check。下面「本机打包」那套
+顺序只在手动兜底时用。runner 没证书 → ad-hoc 签名，下面关于 TCC 授权的坑在 CI 产物上**同样成立**。
+
 **版本号只有一个来源**：根 `Cargo.toml` 的 `[workspace.package] version`。
 `ui/Cargo.toml` 用 `version.workspace = true`，`package.sh` 从工作区读。
 （以前 package.sh 读 ui/Cargo.toml、更新检查读 core 的 `CARGO_PKG_VERSION`，
