@@ -63,6 +63,10 @@ impl Default for Status {
     }
 }
 
+/// 副 collection 读线程退出时往主循环发的哨兵 report id。这支遥控器所有真实报文都带
+/// 非零 report id（hidapi 只在设备不用 report id 时才补 0），所以 0 不会和真报文撞上。
+const RID_SEC_LOST: u8 = 0x00;
+
 pub struct Runtime {
     pub cfg: Arc<RwLock<Config>>,
     pub status: Arc<Status>,
@@ -104,6 +108,8 @@ pub struct Runtime {
     pub learned: Arc<Mutex<Vec<i64>>>,
     tap: Arc<Mutex<Option<crate::tap::Tap>>>,
     pub descriptor: Arc<Mutex<Vec<u8>>>,
+    /// `ir_table_pending()` 的结论缓存：(配置指纹, 结论)
+    ir_pending_cache: Arc<Mutex<Option<(u64, bool)>>>,
     stop: Arc<AtomicBool>,
     /// 还有几条 HID 线程活着（主读线程 + 各副 collection 的读线程）。
     /// `start()` 必须等它们**全部**退出再开新的 —— 同一个设备被两个线程
@@ -153,6 +159,7 @@ impl Runtime {
                 descriptor: Arc::new(Mutex::new(Vec::new())),
                 stop: Arc::new(AtomicBool::new(false)),
                 hid_threads: Arc::new(AtomicUsize::new(0)),
+                ir_pending_cache: Arc::new(Mutex::new(None)),
                 ir_sync_busy: Arc::new(AtomicBool::new(false)),
                 tx,
             },
@@ -527,17 +534,41 @@ impl Runtime {
     /// 当前方案里的红外配置和遥控器里已写入的表**不一致**（有改动没写进去）。
     /// 顶栏的「写入红外」提示就看它。
     pub fn ir_table_pending(&self) -> bool {
-        if !self.cfg.read().settings.mic_model.is_ptt() {
-            return false; // 原厂走 blast，即配即用，没有「写入」这回事
+        // UI 的 pump 每帧都问一次，而编一张表要解析当前方案里全部红外码；
+        // 按「方案 + 四个槽的码 + 已写入的指纹」做个指纹缓存，没变就直接回上次的结论。
+        let (ptt, fp, hash) = {
+            use std::hash::{Hash, Hasher};
+            let c = self.cfg.read();
+            if !c.settings.mic_model.is_ptt() {
+                return false; // 原厂走 blast，即配即用，没有「写入」这回事
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.active.hash(&mut h);
+            c.settings.ir_table_hash.hash(&mut h);
+            let prof = c.profile();
+            for slot in crate::irtable::IR_SLOTS {
+                match prof.action(slot, false) {
+                    Some(a) if a.kind == crate::config::ActionType::IrBlast => a.arg.hash(&mut h),
+                    _ => 0u8.hash(&mut h),
+                }
+            }
+            (true, h.finish(), c.settings.ir_table_hash.clone())
+        };
+        debug_assert!(ptt);
+        if let Some((f, v)) = *self.ir_pending_cache.lock() {
+            if f == fp {
+                return v;
+            }
         }
-        let hash = self.cfg.read().settings.ir_table_hash.clone();
-        match self.build_ir_table_hex() {
+        let v = match self.build_ir_table_hex() {
             // 编不出来（有超长码之类）也算「有改动」：让提示露出来，
             // 点了会得到具体报错，总比默默藏着强
             Err(_) => true,
             Ok((_, 0)) if hash.is_empty() => false, // 没配过也没写过，无事发生
             Ok((hex, _)) => hash != hex,
-        }
+        };
+        *self.ir_pending_cache.lock() = Some((fp, v));
+        v
     }
 
     /// 把当前方案里配的红外码**烧进仿品遥控器**（PID 0x0425 那条路）。
@@ -855,7 +886,13 @@ impl Runtime {
                                     break; // 主循环没了
                                 }
                             }
-                            Err(_) => break, // 设备掉了，主线程那边会走断开流程
+                            Err(_) => {
+                                // 设备掉了。主 collection 多半也会读错，但**不一定**：报文路由会在
+                                // collection 之间漂移，只有副 collection 掉了就是「连着却收不到报文」。
+                                // 发一条哨兵让主线程走断开流程（它会重连、三个 collection 一起重开）。
+                                let _ = tx2.send((RID_SEC_LOST, Vec::new()));
+                                break;
+                            }
                         }
                     }
                 });
@@ -911,7 +948,8 @@ impl Runtime {
                 // ⚠️ 2026-09-10 更正：这里原本写的是「这台遥控器只要 app 握着
                 // HID 句柄就不休眠」—— **错的**。原厂那台的链路由 macOS 维持，
                 // 把 app 整个退掉它照样连着六分钟以上（见 CLAUDE.md 那一节）。
-                struct Alive(ThreadCount, Arc<Status>);
+                // 字段 0 只为了把线程计数的 Drop 挂在这个 guard 上（析构顺序见上文），不读它
+                struct Alive(#[allow(dead_code)] ThreadCount, Arc<Status>);
                 impl Drop for Alive {
                     fn drop(&mut self) {
                         self.1.connected.store(false, Ordering::Relaxed);
@@ -1193,7 +1231,9 @@ impl Runtime {
                     // 上面那条 MIC_ON keepalive 本身就是流量。
                     if let Some(iv) = keepalive {
                         if !mic_now && last_alive.elapsed() >= iv {
-                            let _ = dev.write(&MIC_OFF);
+                            if let Err(e) = dev.write(&MIC_OFF) {
+                                eprintln!("[mic] 实验保活写失败：{e}");
+                            }
                             last_alive = Instant::now();
                         }
                     }
@@ -1206,7 +1246,10 @@ impl Runtime {
                     if self_heal && !mic_now && idle_at.elapsed() >= Duration::from_secs(2) {
                         let now_frames = status.audio_frames.load(Ordering::Relaxed);
                         if now_frames > idle_frames + 5 {
-                            let _ = dev.write(&MIC_OFF);
+                            match dev.write(&MIC_OFF) {
+                                Ok(_) => eprintln!("[mic] 自愈：没开麦却在收音频，补发关麦"),
+                                Err(e) => eprintln!("[mic] 自愈关麦写失败：{e}"),
+                            }
                         }
                         idle_frames = now_frames;
                         idle_at = Instant::now();
@@ -1233,21 +1276,7 @@ impl Runtime {
                                 })
                             };
                             if let Some((key, mods, desc)) = long_key {
-                                let stop_flag = Arc::new(AtomicBool::new(true));
-                                key_repeats.insert(k, stop_flag.clone());
-                                let inj2 = inj.clone();
-                                std::thread::spawn(move || {
-                                    // 首击立刻（350ms 的长按阈值就是「初始延迟」），
-                                    // 之后每 ~60ms 连发一次，直到松手把标志清掉。
-                                    let _ = inj2.key_stroke(&key, &mods);
-                                    while stop_flag.load(Ordering::Relaxed) {
-                                        std::thread::sleep(Duration::from_millis(60));
-                                        if !stop_flag.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        let _ = inj2.key_stroke(&key, &mods);
-                                    }
-                                });
+                                key_repeats.insert(k, spawn_key_repeat(&inj, key, mods));
                                 let _ = tx.send(Event::Key {
                                     key: k,
                                     down: true,
@@ -1312,8 +1341,18 @@ impl Runtime {
                             break;
                         }
                     }
+                    let mut sec_lost = false;
                     while let Ok(r) = fwd_rx.try_recv() {
+                        if r.0 == RID_SEC_LOST {
+                            sec_lost = true;
+                            continue;
+                        }
                         reports.push(r);
+                    }
+                    if sec_lost {
+                        status.connected.store(false, Ordering::Relaxed);
+                        let _ = tx.send(Event::Disconnected("副 collection 读取失败".into()));
+                        break;
                     }
                     if reports.is_empty() {
                         continue;
@@ -1459,6 +1498,12 @@ impl Runtime {
                             hid_key_held.store(!active.is_empty(), Ordering::Relaxed);
 
                             for (k, down) in events {
+                                // 探测窗口里出现过按下就作废 —— 一次快速点按的按下和松开可能落在
+                                // 同一批报文里，处理完 `active` 已经空了，光看 `active` 会漏掉；
+                                // 而按住时 PTT 也出流，漏判就会把 PTT 判成热麦克风。
+                                if down && probe_until.is_some() {
+                                    probe_tainted = true;
+                                }
                                 // 纯观测：诊断长按用，原样上报每个边沿，不影响任何逻辑
                                 if trace_keys.load(Ordering::Relaxed) {
                                     let _ = tx.send(Event::KeyEdge { key: k, down });
@@ -1517,6 +1562,24 @@ impl Runtime {
                                     // 按下立刻开闸，开头那截话才不会丢。
                                     if has_long && at_once {
                                         held.insert(k, (Instant::now(), true)); // 标记已触发
+                                        // 长按槽是映射按键时和「到阈值触发」那条路一致：按住连发
+                                        let long_key = {
+                                            let c = cfg.read();
+                                            c.action_for(k, true).and_then(|(_, a)| {
+                                                (a.kind == ActionType::Key).then(|| {
+                                                    (a.key.clone(), a.mods.clone(), a.describe())
+                                                })
+                                            })
+                                        };
+                                        if let Some((key, mods, desc)) = long_key {
+                                            key_repeats.insert(k, spawn_key_repeat(&inj, key, mods));
+                                            let _ = tx.send(Event::Key {
+                                                key: k,
+                                                down: true,
+                                                result: format!("{desc}（按住连发）"),
+                                            });
+                                            continue;
+                                        }
                                         let r = dispatch(
                                             &cfg,
                                             &status,
@@ -1716,12 +1779,47 @@ impl Runtime {
                     }
                     } // for reports
                 }
-                let _ = dev.write(&MIC_OFF);
-                pressed.lock().clear();
+                // ⚠️ 退出前把**按住中的会话**收掉。线程因断链 / stop 退出时，已经触发的
+                // 长按（按住说话、第三方语音 hold、听写 hold、录音）和隐式会话都没人发松开：
+                // `sink.passing` 和 `mic_on` 留在 true、系统默认输入停在虚拟声卡上、合成的
+                // 修饰键 key_down 没有配对的 key_up、录音/听写永远 Some。
+                // 「凡是重连路径上被置位的状态，都要问一句谁把它清回去」—— 就是这里。
+                if let Some((a, _)) = implied.take() {
+                    let r = implied_session(
+                        &cfg, &status, &inj, &dictating, &tx, &voice, &prev_input, &a, false,
+                    );
+                    eprintln!("[firevibe] 读线程退出 —— 隐式按住会话收尾（{r}）");
+                }
                 // 退出前停掉所有还在连发的重复线程，否则它们会一直删字（泄漏）
                 for (_, stop_flag) in key_repeats.drain() {
                     stop_flag.store(false, Ordering::Relaxed);
                 }
+                for k in active.drain() {
+                    match held.remove(&k) {
+                        // 长按已触发 → 给长按动作发松开（按住说话要停流、修饰键要抬起来）
+                        Some((_, true)) => {
+                            dispatch(
+                                &cfg, &status, &inj, &dictating, &recording, &tx, &voice,
+                                &prev_input, k, false, true,
+                            );
+                        }
+                        // 没到阈值就断了：短按没触发过，什么都不补（断链时的半次按键不算）
+                        Some((_, false)) => {}
+                        // 没起定时器 → 按下时已触发短按，补一次松开配对
+                        None => {
+                            dispatch(
+                                &cfg, &status, &inj, &dictating, &recording, &tx, &voice,
+                                &prev_input, k, false, false,
+                            );
+                        }
+                    }
+                }
+                held.clear();
+                hid_key_held.store(false, Ordering::Relaxed);
+                if let Err(e) = dev.write(&MIC_OFF) {
+                    eprintln!("[mic] 退出前关麦写失败：{e}");
+                }
+                pressed.lock().clear();
             });
         spawn_res?;
         Ok(())
@@ -1751,30 +1849,34 @@ impl Runtime {
         }
         if let Some(act) = act {
             // 「测试一次」只发按下、没有松开。按住类动作因此会一直挂着 ——
-            // 录音会开一个永不结束的会话，按住说话会把麦克风永久开着（费电）。
-            // 给它们补一次 2 秒后的松开，等于「试 2 秒」。
+            // 录音会开一个永不结束的会话，按住说话会把麦克风永久开着（费电），
+            // 第三方语音 hold 的修饰键永远按着、听写 hold 永远不收针。
+            // 凡是需要按下/松开配对的动作，一律补一次 2 秒后的松开，等于「试 2 秒」。
             const TRY: Duration = Duration::from_secs(2);
-            if act.kind == ActionType::Record {
-                let r = run_record(&self.status, &self.recording, &self.tx, true);
-                let (st, rec, tx) =
-                    (self.status.clone(), self.recording.clone(), self.tx.clone());
+            let hold_like = match act.kind {
+                ActionType::Record | ActionType::VoicePtt => true,
+                ActionType::VoiceHotkey | ActionType::VoiceDictate => act.arg == "hold",
+                _ => false,
+            };
+            if hold_like {
+                let r = self.run_action_at(&act, true, Some(slot));
+                let parts = (
+                    self.cfg.clone(),
+                    self.status.clone(),
+                    self.inj.clone(),
+                    self.dictating.clone(),
+                    self.recording.clone(),
+                    self.tx.clone(),
+                    self.voice.clone(),
+                    self.prev_input.clone(),
+                );
+                let act2 = act.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(TRY);
-                    let _ = run_record(&st, &rec, &tx, false);
+                    let (cfg, st, inj, dict, rec, tx, voice, prev) = parts;
+                    release_action(&cfg, &st, &inj, &dict, &rec, &tx, &voice, &prev, &act2);
                 });
-                return if r.is_empty() { "试录 2 秒".into() } else { format!("{r} · 2 秒") };
-            }
-            if act.kind == ActionType::VoicePtt {
-                let r = self.run_action_at(&act, true, Some(slot));
-                if let Some(sink) = self.voice.lock().clone() {
-                    let (cfg, st, prev) =
-                        (self.cfg.clone(), self.status.clone(), self.prev_input.clone());
-                    std::thread::spawn(move || {
-                        std::thread::sleep(TRY);
-                        gate_voice(&cfg, &st, &sink, &prev, false, false);
-                    });
-                }
-                return format!("{r} · 2 秒");
+                return if r.is_empty() { "试 2 秒".into() } else { format!("{r} · 2 秒") };
             }
             return self.run_action_at(&act, true, Some(slot));
         }
@@ -1846,9 +1948,8 @@ impl Runtime {
                 return run_record(&self.status, &self.recording, &self.tx, down);
             }
             ActionType::IrBlast => {
-                let ptt = self.cfg.read().settings.mic_model.is_ptt();
-                return ir_blast(&self.tx, act, ptt, slot);
                 // slot 为 None 时（CLI 直接跑动作）只能说通用的那句
+                return ir_blast(&self.cfg, &self.tx, act, slot);
             }
             ActionType::SwitchProfile => {
                 if !down {
@@ -1941,11 +2042,11 @@ impl Runtime {
                 Err(e) => format!("失败: {e}"),
             },
             ActionType::OpenApp => {
-                spawn_open_app(&act.arg);
+                spawn_open_app(&act.arg, self.tx.clone());
                 act.describe()
             }
             ActionType::AppleScript => {
-                spawn_applescript(&act.arg);
+                spawn_applescript(&act.arg, self.tx.clone());
                 act.describe()
             }
             ActionType::Http => {
@@ -1953,7 +2054,7 @@ impl Runtime {
                 return act.describe();
             }
             ActionType::Shell => {
-                spawn_shell(&act.arg);
+                spawn_shell(&act.arg, self.tx.clone());
                 act.describe()
             }
         }
@@ -2024,6 +2125,10 @@ impl Runtime {
         self.stop_light();
         self.status.mic_on.store(false, Ordering::Relaxed);
         self.stop_voice();
+        // 统计是 10 秒节流落盘的，退出前把最后这一截写掉，不然每次退出都丢一点
+        if let Err(e) = self.cfg.read().save() {
+            eprintln!("[config] 退出前保存失败：{e}");
+        }
     }
 
     /// 只让 HID 读线程退出，**不动映射、不拆语音链路**。重连尝试用这个。
@@ -2296,7 +2401,7 @@ fn dispatch(
                 None => String::new(),
             }
         }
-        ActionType::IrBlast => ir_blast(tx, &act, cfg.read().settings.mic_model.is_ptt(), Some(slot)),
+        ActionType::IrBlast => ir_blast(cfg, tx, &act, Some(slot)),
         ActionType::Key => match inj.key_stroke(&act.key, &act.mods) {
             Ok(_) => act.describe(),
             Err(e) => format!("失败: {e}"),
@@ -2306,15 +2411,15 @@ fn dispatch(
             Err(e) => format!("失败: {e}"),
         },
         ActionType::OpenApp => {
-            spawn_open_app(&act.arg);
+            spawn_open_app(&act.arg, tx.clone());
             act.describe()
         }
         ActionType::AppleScript => {
-            spawn_applescript(&act.arg);
+            spawn_applescript(&act.arg, tx.clone());
             act.describe()
         }
         ActionType::Shell => {
-            spawn_shell(&act.arg);
+            spawn_shell(&act.arg, tx.clone());
             act.describe()
         }
         ActionType::Http => {
@@ -2410,6 +2515,7 @@ fn gate_dictation(
         return String::new();
     };
     status.mic_on.store(false, Ordering::Relaxed);
+    add_voice_seconds(cfg, rec.seconds() as f64);
     if rec.seconds() < 0.25 {
         return "说得太短".into();
     }
@@ -2460,8 +2566,9 @@ fn gate_dictation(
                         return;
                     }
                     if now.as_ref().map(|f| f.pid) != Some(want.pid) {
-                        let ok = crate::frontapp::activate(want.pid);
-                        std::thread::sleep(std::time::Duration::from_millis(180));
+                        // 激活是异步的：睁眼等前台真的切过去再打字，固定睡 180ms 在协作式
+                        // 激活（macOS 14+）下常常不够，字会落进别的窗口
+                        let ok = crate::frontapp::activate_and_wait(want.pid, 600);
                         eprintln!(
                             "[stt] 切回 {} → {ok}，现在前台 = {:?}",
                             want.name,
@@ -2524,6 +2631,26 @@ fn gate_voice(
     // 它收到快捷键就开麦，切换晚一步它就绑错设备。
     wait: bool,
 ) {
+    // 会话代数：on 一次 +1。关麦那条路要睡 400ms 再还原输入设备 —— 400ms 内又开了一次
+    // 会话的话（连按两下麦克风键），醒来时发现代数变了就什么都不做。不然：第二次 on 看到
+    // 默认输入「已经是虚拟声卡」直接返回，紧接着第一次 off 醒来把默认输入切回真麦 ——
+    // 第二次会话全程第三方工具听的是你的真麦克风。
+    static VOICE_SESSION: AtomicU64 = AtomicU64::new(0);
+    static VOICE_ON_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    let my_gen = if on {
+        VOICE_SESSION.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        VOICE_SESSION.load(Ordering::SeqCst)
+    };
+    // 语音累计时长（统计页那一格）：开始记时刻，结束把时长加进 stats
+    if on {
+        let mut t = VOICE_ON_AT.lock();
+        if t.is_none() {
+            *t = Some(Instant::now());
+        }
+    } else if let Some(t0) = VOICE_ON_AT.lock().take() {
+        add_voice_seconds(cfg, t0.elapsed().as_secs_f64());
+    }
     sink.set_passing(on);
     // 开麦是热的：发一次 MIC_ON 就一直吐流。所以跟着说话状态开关，
     // 别一直开着 —— 蓝灯一直闪、还费遥控器的电。
@@ -2571,6 +2698,9 @@ fn gate_voice(
         } else {
             // 晚 400ms 再切回去：消费方可能还在读缓冲，立刻换设备会把尾音截掉
             std::thread::sleep(Duration::from_millis(400));
+            if VOICE_SESSION.load(Ordering::SeqCst) != my_gen {
+                return; // 这 400ms 里又开了新会话，输入设备归它管，别切回去
+            }
             if let Some(id) = prev.lock().take() {
                 let _ = crate::audio::set_default_input(id);
             }
@@ -2592,8 +2722,33 @@ fn gate_voice(
     }
 }
 
+/// 子进程跑完了，失败就把最后一行 stderr 报回界面。
+///
+/// 以前这三类动作都是 `spawn()` 完就不管：`spawn()` 成功只说明 `open`/`sh` 这个进程
+/// 起来了，bundle id 不存在、脚本语法错、命令退出非零全都看不见 —— 界面「测试」
+/// 永远显示成功（用户拿 shell+curl 就这么栽过，HTTP 动作就是为此单独加的）。
+fn report_child(tx: &Sender<Event>, what: &str, r: std::io::Result<std::process::Output>) -> bool {
+    match r {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let last = err.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("");
+            let _ = tx.send(Event::Log(format!(
+                "{what}失败（退出码 {}）{}{last}",
+                o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                if last.is_empty() { "" } else { "：" }
+            )));
+            false
+        }
+        Err(e) => {
+            let _ = tx.send(Event::Log(format!("{what}起不来：{e}")));
+            false
+        }
+    }
+}
+
 /// 打开应用。参数可以是 bundle id（含点号）、应用名、或路径。
-fn spawn_open_app(target: &str) {
+fn spawn_open_app(target: &str, tx: Sender<Event>) {
     let t = target.to_string();
     if t.is_empty() {
         return;
@@ -2603,31 +2758,39 @@ fn spawn_open_app(target: &str) {
         {
             // 带点号且不像路径 -> 当 bundle id 用 -b，更稳（不受改名影响）
             let looks_bundle = t.contains('.') && !t.contains('/') && !t.ends_with(".app");
-            let r = if looks_bundle {
-                std::process::Command::new("open").args(["-b", &t]).spawn()
+            if looks_bundle {
+                // bundle id 打不开（open 退出非零）时退回按名字试一次 —— 要看退出码，
+                // `spawn()` 成功不代表打开成功
+                let r = std::process::Command::new("open").args(["-b", &t]).output();
+                if matches!(&r, Ok(o) if o.status.success()) {
+                    return;
+                }
+                let r2 = std::process::Command::new("open").args(["-a", &t]).output();
+                if !matches!(&r2, Ok(o) if o.status.success()) {
+                    report_child(&tx, &format!("打开应用 {t} "), r);
+                }
             } else {
-                std::process::Command::new("open").args(["-a", &t]).spawn()
-            };
-            // bundle id 打不开时退回按名字试一次
-            if r.is_err() && looks_bundle {
-                let _ = std::process::Command::new("open").args(["-a", &t]).spawn();
+                let r = std::process::Command::new("open").args(["-a", &t]).output();
+                report_child(&tx, &format!("打开应用 {t} "), r);
             }
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = std::process::Command::new("gtk-launch").arg(&t).spawn();
+            let r = std::process::Command::new("gtk-launch").arg(&t).output();
+            report_child(&tx, &format!("打开应用 {t} "), r);
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("cmd")
+            let r = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &t])
-                .spawn();
+                .output();
+            report_child(&tx, &format!("打开应用 {t} "), r);
         }
     });
 }
 
 /// 执行 AppleScript（仅 macOS；其他平台忽略）
-fn spawn_applescript(script: &str) {
+fn spawn_applescript(script: &str, tx: Sender<Event>) {
     let s = script.to_string();
     if s.is_empty() {
         return;
@@ -2635,28 +2798,92 @@ fn spawn_applescript(script: &str) {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("osascript")
-                .args(["-e", &s])
-                .spawn();
+            let r = std::process::Command::new("osascript").args(["-e", &s]).output();
+            report_child(&tx, "AppleScript ", r);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = &s;
+        {
+            let _ = (&s, &tx);
+        }
     });
 }
 
-fn spawn_shell(cmd: &str) {
+fn spawn_shell(cmd: &str, tx: Sender<Event>) {
     let c = cmd.to_string();
     if c.is_empty() {
         return;
     }
     std::thread::spawn(move || {
         #[cfg(windows)]
-        let _ = std::process::Command::new("cmd").args(["/C", &c]).spawn();
+        let r = std::process::Command::new("cmd").args(["/C", &c]).output();
         #[cfg(not(windows))]
-        let _ = std::process::Command::new("/bin/sh")
-            .args(["-c", &c])
-            .spawn();
+        let r = std::process::Command::new("/bin/sh").args(["-c", &c]).output();
+        report_child(&tx, "命令", r);
     });
+}
+
+/// 长按槽里的映射按键「按住连发」：首击立刻（长按阈值就是初始延迟），之后每 ~60ms
+/// 一下，直到返回的标志被清成 false。合成事件在 macOS 上不会自己重复，得我们按节奏重发。
+fn spawn_key_repeat(inj: &Arc<dyn Injector>, key: String, mods: Vec<String>) -> Arc<AtomicBool> {
+    let stop_flag = Arc::new(AtomicBool::new(true));
+    let flag = stop_flag.clone();
+    let inj2 = inj.clone();
+    std::thread::spawn(move || {
+        let _ = inj2.key_stroke(&key, &mods);
+        while flag.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(60));
+            if !flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = inj2.key_stroke(&key, &mods);
+        }
+    });
+    stop_flag
+}
+
+/// 给一个「按住类」动作补发松开（界面「测试」用）。各动作的 up 半边和 dispatch 里一致。
+fn release_action(
+    cfg: &Arc<RwLock<Config>>,
+    status: &Arc<Status>,
+    inj: &Arc<dyn Injector>,
+    dictating: &Arc<Mutex<Option<crate::stt::Recorder>>>,
+    recording: &Arc<Mutex<Option<crate::recorder::Rec>>>,
+    tx: &Sender<Event>,
+    voice: &Arc<Mutex<Option<Arc<VoiceSink>>>>,
+    prev: &Arc<Mutex<Option<u32>>>,
+    act: &Action,
+) {
+    match act.kind {
+        ActionType::Record => {
+            let _ = run_record(status, recording, tx, false);
+        }
+        ActionType::VoicePtt => {
+            if let Some(sink) = voice.lock().clone() {
+                gate_voice(cfg, status, &sink, prev, false, false);
+            }
+        }
+        ActionType::VoiceDictate => {
+            let _ = gate_dictation(cfg, status, inj, dictating, tx, false);
+        }
+        ActionType::VoiceHotkey => {
+            if let Some(sink) = voice.lock().clone() {
+                gate_voice(cfg, status, &sink, prev, false, true);
+            }
+            hold_long_enough(&act.key);
+            if let Err(e) = inj.key_up(&act.key, &act.mods) {
+                let _ = tx.send(Event::Log(format!("松开快捷键失败：{e}")));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 语音累计秒数（统计页「语音用量」那格）。只加内存里的值，落盘交给 10 秒节流的那条路。
+fn add_voice_seconds(cfg: &Arc<RwLock<Config>>, secs: f64) {
+    if secs <= 0.0 || !secs.is_finite() {
+        return;
+    }
+    cfg.write().stats.voice_seconds += secs;
 }
 
 /// 发一个 HTTP 请求。用 `curl` 直接传**参数向量**（不过 shell），所以 URL、
@@ -2910,11 +3137,18 @@ fn ir_device_name() -> String {
 /// 这个区别不是实现偷懒，是固件决定的。仿品上试过 blast 的全套流程，
 /// 设备回 `0x02` 说成功但什么都不发（见 NOTES.md）。
 fn ir_blast(
+    cfg: &Arc<RwLock<Config>>,
     tx: &Sender<Event>,
     act: &Action,
-    ptt: bool,
     slot: Option<crate::layout::Slot>,
 ) -> String {
+    let (ptt, table_written) = {
+        let c = cfg.read();
+        (
+            c.settings.mic_model.is_ptt(),
+            !c.settings.ir_table_hash.is_empty(),
+        )
+    };
     if ptt {
         // 仿品：红外已经由遥控器自己发出去了。这里只负责把话说清楚。
         if let Some(s) = slot {
@@ -2924,6 +3158,12 @@ fn ir_blast(
                 let _ = tx.send(Event::Log(m.clone()));
                 return m;
             }
+        }
+        if !table_written {
+            // 表从来没写进过遥控器，按这个键什么都不会发 —— 别说「已由遥控器发出」
+            let m = "红外码还没写进遥控器 —— 点顶栏的「写入红外」".to_string();
+            let _ = tx.send(Event::Log(m.clone()));
+            return m;
         }
         return match crate::ir::IrCode::parse(&act.arg) {
             Ok(c) => format!("红外由遥控器自己发出 · {}", c.summary()),
@@ -2953,6 +3193,15 @@ fn ir_blast(
                     m
                 }
                 Ok(table) => {
+                    // 同一时刻只放一发：连按两下会起两个 irblast 对同一组 GATT 特征写，
+                    // 设备那边的会话会撞车（写表那条路早就为此加了 ir_sync_busy，这里补上）。
+                    static IR_BUSY: AtomicBool = AtomicBool::new(false);
+                    if IR_BUSY
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        return "上一发红外还没发完，稍等".into();
+                    }
                     // 交给独立小进程走 GATT（在本进程里建 CBCentralManager 不回调，
                     // 和 battprobe 同一个坑）。异步跑，别卡住按键分发。
                     let name = ir_device_name();
@@ -2960,6 +3209,13 @@ fn ir_blast(
                     let tx2 = tx.clone();
                     let sum = code.summary();
                     std::thread::spawn(move || {
+                        struct Unbusy;
+                        impl Drop for Unbusy {
+                            fn drop(&mut self) {
+                                IR_BUSY.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        let _unbusy = Unbusy;
                         let Some(exe) = ir_blaster_path() else {
                             let _ = tx2.send(Event::Log("找不到 irblast，重新打包一次".into()));
                             return;
