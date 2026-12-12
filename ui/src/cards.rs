@@ -261,8 +261,20 @@ impl FireVibe {
                     .child(
                         menu_item(("mi-rm", slot as usize), "delete", l.remove(), true).on_click(
                             cx.listener(move |this, _, _, cx| {
+                                // 移除带红外的槽也要刷「写入红外」提示 —— 仿品遥控器里
+                                // 还烧着这条旧码，得点一次写入才清掉（和编辑器里改动作同理）
+                                let had_ir = this.rt.cfg.read().profile().get(slot).is_some_and(|sa| {
+                                    sa.short.kind == ActionType::IrBlast || sa.long.kind == ActionType::IrBlast
+                                });
                                 this.rt.cfg.write().profile_mut().remove(slot);
                                 this.save();
+                                if had_ir {
+                                    this.refresh_ir_pending();
+                                    if this.ir_pending {
+                                        let m = this.l().ir_pending_hint().to_string();
+                                        this.toast(m);
+                                    }
+                                }
                                 this.menu_open = None;
                                 cx.notify();
                             }),
@@ -731,14 +743,6 @@ pub fn describe(a: &Action, l: crate::i18n::L) -> (String, String) {
             l.dsc_record_hint().into(),
         ),
         // 卡片第二行直接给码的摘要 / 或者说清哪儿不对，不用点进去才知道
-        ActionType::IrBlast => (
-            l.dsc_ir().into(),
-            match firevibe_core::ir::IrCode::parse(&a.arg) {
-                Ok(c) => c.summary(),
-                Err(e) => e,
-            },
-        ),
-        // 卡片上第二行直接给码的摘要 / 或者说清哪儿不对，不用点进去才知道
         ActionType::IrBlast => (
             l.dsc_ir().into(),
             match firevibe_core::ir::IrCode::parse(&a.arg) {

@@ -13,6 +13,31 @@ use firevibe_core::{
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Window};
 use gpui_component::input::Input;
 
+/// 共用输入框里的文本属于哪一类参数。切换动作类型时，不同类之间不保留文本。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgGroup {
+    /// 没有文本参数（无 / 映射按键 / 语音类 / 录音）
+    NoArg,
+    /// 自由文本（文字 / 应用 / AppleScript / 命令 / HTTP 的 URL）
+    FreeText,
+    /// 红外码
+    Ir,
+    /// 目标方案名
+    Profile,
+}
+fn arg_group(k: ActionType) -> ArgGroup {
+    match k {
+        ActionType::Text
+        | ActionType::OpenApp
+        | ActionType::AppleScript
+        | ActionType::Shell
+        | ActionType::Http => ArgGroup::FreeText,
+        ActionType::IrBlast => ArgGroup::Ir,
+        ActionType::SwitchProfile => ArgGroup::Profile,
+        _ => ArgGroup::NoArg,
+    }
+}
+
 impl FireVibe {
     pub fn open_editor(
         &mut self,
@@ -171,17 +196,24 @@ impl FireVibe {
                     | ActionType::Record
             );
             let el = if voiced {
-                chip_icon(("kind", k as usize), k.label(), k == d.kind, "mic", MIC_MARK)
+                chip_icon(("kind", k as usize), l.action_label(k), k == d.kind, "mic", MIC_MARK)
             } else {
-                chip(("kind", k as usize), k.label(), k == d.kind)
+                chip(("kind", k as usize), l.action_label(k), k == d.kind)
             };
             types = types.child(el.on_click(
                 cx.listener(move |this, _, window, cx| {
                     if let Some(dd) = &mut this.dialog {
+                        let was = dd.kind;
                         dd.kind = k;
                         // URL 占位随类型走：HTTP 才显示示例，切到别的类型清掉（共用输入框）
                         let ph = if k == ActionType::Http { "https://example.com/webhook" } else { "" };
                         dd.input.update(cx, |s, c| s.set_placeholder(ph, window, c));
+                        // 共用输入框里的文本只在「同一类参数」之间保留（比如命令改成 AppleScript）。
+                        // 切到红外 / 切换方案 / 无参数类型时清空 —— 不然上一类型残留的文本
+                        // 会原样存进 arg（切换方案存成一个找不到的方案名、录音带着一段命令落盘）。
+                        if arg_group(was) != arg_group(k) || arg_group(k) == ArgGroup::NoArg {
+                            dd.input.update(cx, |s, c| s.set_value("", window, c));
+                        }
                         // 选了要热键的类型、又还没设过键 —— 直接开始录，
                         // 省得再点一下输入框
                         let needs_hotkey = matches!(k, ActionType::Key | ActionType::VoiceHotkey);
@@ -468,7 +500,7 @@ l.hotkey_tap_hint()
                     )));
                 }
                 body = body
-                    .child(hint_box(d.kind.hint()))
+                    .child(hint_box(l.action_hint(d.kind)))
                     .child(div().child(field_lab(l.switch_profile_target())).child(row));
             }
             _ if ptt_note => {
@@ -476,7 +508,7 @@ l.hotkey_tap_hint()
             }
             _ => {
                 // 无 / 语音两种没有参数，用一行说明代替，弹窗高度不至于塌掉
-                body = body.child(hint_box(d.kind.hint()));
+                body = body.child(hint_box(l.action_hint(d.kind)));
                 // 「按住说话」只灌音频、不发任何按键。想让第三方工具跟着一起开录，
                 // 得用「第三方语音输入」—— 这两个的差别不写出来很容易选错。
                 if d.kind == ActionType::VoicePtt {
@@ -519,8 +551,7 @@ l.hotkey_tap_hint()
             .child(spacer())
             .child(
                 mini2("dlg-cancel", l.cancel()).on_click(cx.listener(|this, _, _, cx| {
-                    this.dialog = None;
-                    cx.notify();
+                    this.cancel_dialog(cx);
                 })),
             )
             .child(
@@ -582,34 +613,56 @@ l.hotkey_tap_hint()
             )
             .into_any_element()
     }
-    /// 「外部语音 app」的 arg 存的是触发模式，其余类型才是输入框里的文本
+    /// 语音类动作的 arg 存的是触发模式（跟着短按/长按走），带文本参数的类型才取输入框。
+    ///
+    /// ⚠️ 「语音转文字」和「录音」也要产出 `hold`/`tap` —— runtime 用 `arg == "hold"`
+    /// 判定「按住说话、松手出字」还是「点一下开、再点一下关」，隐式按住会话也只认 hold。
+    /// 以前只给 VoiceHotkey 写模式，dictate 配在长按槽上实际跑的是点按模式，
+    /// 卡片和提示文案却按 hold 显示 —— 界面和行为对不上。
     fn dialog_arg(&self, cx: &Context<Self>) -> String {
         let Some(d) = &self.dialog else {
             return String::new();
         };
-        if d.kind == ActionType::VoiceHotkey {
-            // 长按 = 按住；短按 = 单击或双击（看目标工具的约定）
-            if d.long {
-                "hold".into()
-            } else if d.dbl {
-                "double".into()
-            } else {
-                "tap".into()
+        match d.kind {
+            ActionType::VoiceHotkey => {
+                // 长按 = 按住；短按 = 单击或双击（看目标工具的约定）
+                if d.long {
+                    "hold".into()
+                } else if d.dbl {
+                    "double".into()
+                } else {
+                    "tap".into()
+                }
             }
-        } else {
-            d.input.read(cx).value().to_string()
+            ActionType::VoiceDictate | ActionType::Record => {
+                if d.long { "hold".into() } else { "tap".into() }
+            }
+            k if arg_group(k) != ArgGroup::NoArg => d.input.read(cx).value().to_string(),
+            // 无参数类型：别把共用输入框里上一类型残留的文本存进去
+            _ => String::new(),
         }
     }
-    /// 从弹窗当前状态构造完整 Action（含 HTTP 的方法/请求体/重试/超时）
-    fn build_action(&self, cx: &Context<Self>) -> Option<Action> {
+    /// 从弹窗当前状态构造完整 Action（含 HTTP 的方法/请求体/重试/超时）。
+    /// `Err(Some(msg))` = 输入有问题要提示用户；`Err(None)` = 弹窗不在。
+    fn build_action(&self, cx: &Context<Self>) -> Result<Action, Option<String>> {
         let arg = self.dialog_arg(cx);
-        let d = self.dialog.as_ref()?;
+        let d = self.dialog.as_ref().ok_or(None)?;
         let mut a = to_action(d, &arg);
         if d.kind == ActionType::Http {
             a.method = if d.post { "POST".into() } else { "GET".into() };
             a.body = d.body_in.read(cx).value().to_string();
-            a.retries = d.retries_in.read(cx).value().trim().parse().unwrap_or(0);
-            a.timeout_ms = d.timeout_in.read(cx).value().trim().parse().unwrap_or(0);
+            // 空 = 默认；非数字/负数以前静默变 0，用户填错了毫无感觉。现在拦下来提示。
+            let num = |v: String| -> Result<u32, Option<String>> {
+                let v = v.trim().to_string();
+                if v.is_empty() {
+                    return Ok(0);
+                }
+                v.parse::<u32>()
+                    .map_err(|_| Some(self.l().toast_http_num_invalid().to_string()))
+            };
+            a.retries = num(d.retries_in.read(cx).value().to_string())?.min(10);
+            let t = num(d.timeout_in.read(cx).value().to_string())?;
+            a.timeout_ms = if t == 0 { 0 } else { t.clamp(100, 60_000) };
         }
         // 红外：把名称写进码里再存成 JSON。
         // 必须转成 JSON —— Pronto 和裸时长数组都表达不了 label，
@@ -623,11 +676,20 @@ l.hotkey_tap_hint()
                 }
             }
         }
-        Some(a)
+        Ok(a)
     }
     /// 保存弹窗
     fn save_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.build_action(cx) else { return };
+        let a = match self.build_action(cx) {
+            Ok(a) => a,
+            Err(m) => {
+                if let Some(m) = m {
+                    self.toast(m);
+                    cx.notify();
+                }
+                return;
+            }
+        };
         // 红外码在这儿才拦：编辑时空着不报错，但空着/写错了不给存 —— 存进去
         // 也是个按下去只会报错的死动作。
         if a.kind == ActionType::IrBlast {
@@ -681,9 +743,36 @@ l.hotkey_tap_hint()
         self.dialog = None;
         cx.notify();
     }
+    /// 取消编辑。「添加按键」那条路是先给槽位落一张空卡再开编辑器 ——
+    /// 用户取消的话别留下一张「未设置 / 未设置」的空卡（而且已经写盘了）。
+    /// 只收尾两行都空、也没被禁用的槽；用户主动禁用的键是有意义的，不动。
+    fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
+        let slot = self.dialog.take().map(|d| d.slot);
+        if let Some(slot) = slot {
+            let empty = self.rt.cfg.read().profile().get(slot).is_some_and(|sa| {
+                !sa.disabled
+                    && sa.short.kind == ActionType::None
+                    && sa.long.kind == ActionType::None
+            });
+            if empty {
+                self.rt.cfg.write().profile_mut().remove(slot);
+                self.save();
+            }
+        }
+        cx.notify();
+    }
     /// 弹窗里「测试一次」：用当前编辑值直接跑，不落盘
     fn run_dialog_action(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.build_action(cx) else { return };
+        let a = match self.build_action(cx) {
+            Ok(a) => a,
+            Err(m) => {
+                if let Some(m) = m {
+                    self.toast(m);
+                    cx.notify();
+                }
+                return;
+            }
+        };
         // 仿品的红外电脑指挥不动（它自己按键才发），别让「测试一次」假装成功
         if a.kind == ActionType::IrBlast && self.rt.cfg.read().settings.mic_model.is_ptt() {
             self.toast(self.l().ir_clone_untestable().to_string());
@@ -1049,7 +1138,7 @@ fn ir_library(
                             .flex_none()
                             .text_size(px(11.))
                             .text_color(c(INK3))
-                            .child(SharedString::from(format!("{} · {} 键", h.category, h.buttons))),
+                            .child(SharedString::from(l.ir_lib_buttons(&h.category, h.buttons))),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(d) = &mut this.dialog {

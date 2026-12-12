@@ -68,9 +68,17 @@ fn short_date(s: &str) -> String {
 }
 
 /// 从 by_day 取最近 RECENT_DAYS 天（补 0），返回按时间正序的 (日期, 次数)。
+/// 终点是**今天**，不是最后一个有活动的日子 —— 停用一周后曲线要能看出「最近没用」。
 fn recent_series(st: &Stats) -> Vec<(String, u64)> {
-    let Some(last) = st.by_day.keys().last().cloned() else {
-        return Vec::new();
+    let today = firevibe_core::config::today();
+    let last = if today.is_empty() {
+        // `date` 跑不起来时才退回最后活跃日
+        match st.by_day.keys().last().cloned() {
+            Some(d) => d,
+            None => return Vec::new(),
+        }
+    } else {
+        today
     };
     let mut days: Vec<String> = vec![last.clone()];
     let mut cur = last;
@@ -94,10 +102,27 @@ fn recent_series(st: &Stats) -> Vec<(String, u64)> {
 
 /// 最近使用折线图：面积渐隐 + 折线 + 数据点。峰值当 y 轴最大值标左上角，
 /// x 轴均匀铺几个日期（正常折线图画法）。
-fn usage_chart(days: &[(String, u64)]) -> AnyElement {
+fn usage_chart(days: &[(String, u64)], l: crate::i18n::L) -> AnyElement {
     let peak = days.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1);
     let vals: Vec<f32> = days.iter().map(|(_, v)| *v as f32 / peak as f32).collect();
     let n = vals.len();
+    // 点不够画不成线（`by_day` 空：`date` 失败过 / 导入的老统计）。下面 x 轴那段
+    // `(n - 1)` 在 n == 0 时会下溢 panic，所以整块换成占位。
+    if n < 2 {
+        return group()
+            .p(px(14.))
+            .child(
+                div()
+                    .h(px(96.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(c(INK3))
+                    .child(SharedString::from(l.stats_no_recent())),
+            )
+            .into_any_element();
+    }
 
     // ⚠️ canvas 元素默认 0×0（remote.rs 那处只用 bounds.origin 按绝对坐标画，
     // 所以没暴露这点）。这里要用 bounds.size，必须给 canvas **显式撑满**，
@@ -433,7 +458,8 @@ impl FireVibe {
         }
 
         // ── 今天 / 本周活跃 ──
-        let today = st.by_day.keys().last().cloned().unwrap_or_default();
+        // 「今天」就是今天 —— 以前取的是最后一个有活动的日子，几天没用也显示上次的数
+        let today = firevibe_core::config::today();
         let today_n = st.by_day.get(&today).copied().unwrap_or(0);
         let active_days = st.by_day.len();
 
@@ -500,8 +526,9 @@ impl FireVibe {
         }
 
         // ── 语音用量 ──
-        let mins = (st.voice_seconds / 60.0).floor() as u64;
-        let secs = (st.voice_seconds % 60.0).round() as u64;
+        // 先整体取整再拆分秒 —— 直接 `% 60` 再 round 会得出「1m 60s」
+        let total_secs = st.voice_seconds.max(0.0).round() as u64;
+        let (mins, secs) = (total_secs / 60, total_secs % 60);
         let voice_dur = if mins > 0 {
             format!("{mins}m {secs}s")
         } else {
@@ -523,7 +550,7 @@ impl FireVibe {
             .child(section_lab(l.stats_overview()).mt(px(20.)).mb(px(8.)))
             .child(overview)
             .child(section_lab(l.stats_recent()).mt(px(22.)).mb(px(8.)))
-            .child(usage_chart(&recent_series(&st)))
+            .child(usage_chart(&recent_series(&st), l))
             .child(section_lab(l.stats_by_key()).mt(px(22.)).mb(px(8.)))
             .child(group().p(px(16.)).child(slot_rows))
             .child(section_lab(l.stats_by_action()).mt(px(22.)).mb(px(8.)))
