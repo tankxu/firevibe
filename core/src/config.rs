@@ -568,7 +568,8 @@ pub struct Settings {
     /// ⚠️ 更重要的是**它为空时绝不自动写**。用户没配过红外就去写一张空表，
     /// 等于把电视「设备控制」烧进去的音量/静音红外平白抹掉 —— 装个 app
     /// 把人家遥控器搞残，没有比这更糟的。清空只在用户自己删掉动作时发生。
-
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ir_table_hash: String,
 
     /// 闲置多少分钟后主动断开遥控器的 BLE 链路、让它真睡。0 = 不断（一直连着）。
     ///
@@ -581,8 +582,6 @@ pub struct Settings {
     /// 所以默认给得宽松，真正在用的时候碰不到；放一晚上就能省下一整夜的待机电流。
     #[serde(default = "default_idle_sleep_min")]
     pub idle_sleep_min: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub ir_table_hash: String,
 }
 fn default_true() -> bool {
     true
@@ -681,26 +680,41 @@ pub struct Stats {
     pub since: String,
 }
 
-/// 今天 YYYY-MM-DD（用 `date` 命令，和别处一致，避免自己算历法/时区）
-fn today() -> String {
-    std::process::Command::new("date")
-        .arg("+%Y-%m-%d")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+/// 本地时间格式化（`strftime`）。
+///
+/// 以前是 spawn 一个 `date` 子进程 —— 但 `Stats::record` 在 **HID 读线程里、持着
+/// `cfg.write()`** 的时候调它，每按一次键 fork/exec 一回（几毫秒到几十毫秒），
+/// 期间 UI 和别的线程所有 `cfg.read()` 都被卡住。`localtime_r` + `strftime`
+/// 就是 `date` 自己在用的那两个调用，时区/夏令时的处理一样，还不用起进程。
+fn local_fmt(fmt: &str) -> String {
+    use std::ffi::CString;
+    let Ok(cfmt) = CString::new(fmt) else { return String::new() };
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            cfmt.as_ptr(),
+            &tm,
+        );
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
 }
 
-/// 现在 `YYYY-MM-DD HH:MM`（同样走 `date`，别自己算时区）
-fn now_min() -> String {
-    std::process::Command::new("date")
-        .arg("+%Y-%m-%d %H:%M")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+/// 今天 `YYYY-MM-DD`（本地时区）
+pub fn today() -> String {
+    local_fmt("%Y-%m-%d")
+}
+
+/// 现在 `YYYY-MM-DD HH:MM`（本地时区）
+pub fn now_min() -> String {
+    local_fmt("%Y-%m-%d %H:%M")
 }
 
 impl Stats {
@@ -971,7 +985,8 @@ impl Config {
         }
         // 兜底：任何停在旧默认值 "BlackHole" 的配置都指向我们自己那块 ——
         // 真 BlackHole 传输类型 Virtual，豆包滤得掉、喂不进（见 preferred_voice_device）。
-        if c.voice.device == "BlackHole" {
+        // 空名同理：UI 用 `contains(device)` 认虚拟声卡，空串对谁都 true，输入卡会常亮「卡住」。
+        if c.voice.device == "BlackHole" || c.voice.device.trim().is_empty() {
             c.voice.device = crate::audiodriver::DEVICE_NAME.into();
         }
         (c, migrated)
@@ -1067,15 +1082,79 @@ impl Config {
         self.active = self.profiles.len() - 1;
     }
 
-    pub fn remove_profile(&mut self, i: usize) {
+    /// 删掉第 `i` 套方案。至少保留一套；返回是否真的删了。
+    ///
+    /// `active` 存的是**下标**：删掉它前面的一套，它要跟着减一才还指着同一套方案；
+    /// 删掉的正是它自己时，落到前一套（没有前一套就是新的第 0 套）。以前只在越界时
+    /// 夹一下，删 active 之前的方案会让当前方案悄悄变成另一套。
+    pub fn remove_profile(&mut self, i: usize) -> bool {
         if self.profiles.len() <= 1 || i >= self.profiles.len() {
-            return;
+            return false;
         }
         self.profiles.remove(i);
-
+        if i < self.active {
+            self.active -= 1;
+        } else if i == self.active {
+            self.active = i.saturating_sub(1);
+        }
         if self.active >= self.profiles.len() {
             self.active = self.profiles.len() - 1;
         }
+        true
+    }
+
+    /// 复制第 `i` 套方案，插在它后面并选中。名字由调用方给（先用 `unique_profile_name`）。
+    pub fn duplicate_profile(&mut self, i: usize, name: impl Into<String>) -> Option<usize> {
+        let src = self.profiles.get(i)?.clone();
+        let at = i + 1;
+        self.profiles.insert(
+            at,
+            Profile {
+                name: name.into(),
+                actions: src.actions,
+            },
+        );
+        self.active = at;
+        Some(at)
+    }
+
+    /// 方案改名。会把各方案里 `SwitchProfile` 动作按**名字**引用它的地方一起改过来 ——
+    /// 那个动作存的是目标方案名，不跟着改就静默失效。空名/重名直接拒绝（返回 false）。
+    pub fn rename_profile(&mut self, i: usize, new_name: &str) -> bool {
+        let new_name = new_name.trim();
+        if new_name.is_empty() || i >= self.profiles.len() {
+            return false;
+        }
+        if self
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(j, p)| j != i && p.name == new_name)
+        {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.profiles[i].name, new_name.to_string());
+        if old != new_name {
+            for p in &mut self.profiles {
+                for sa in &mut p.actions {
+                    for a in [&mut sa.short, &mut sa.long] {
+                        if a.kind == ActionType::SwitchProfile && a.arg == old {
+                            a.arg = new_name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// 生成一个不和现有方案撞名的名字：`base`、`base 2`、`base 3`…
+    pub fn unique_profile_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.profiles.iter().any(|p| p.name == n);
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap()
     }
 
     // ---- slot <-> usage ----
@@ -1116,6 +1195,45 @@ mod tests {
     #[test]
     fn imported_json_is_validated_instead_of_silently_defaulting() {
         assert!(Config::from_json("{ definitely not json }").is_err());
+    }
+
+    #[test]
+    fn removing_a_profile_before_the_active_one_keeps_the_selection() {
+        let mut c = Config::default();
+        c.add_profile("A");
+        c.add_profile("B"); // 默认, Vibe, A, B ; active = 3 (B)
+        assert_eq!(c.profile_name(), "B");
+        assert!(c.remove_profile(0));
+        assert_eq!(c.profile_name(), "B", "删 active 前面的方案，当前方案不该变");
+        assert_eq!(c.active, 2);
+        assert!(c.remove_profile(c.active)); // 删自己 → 前一套
+        assert_eq!(c.profile_name(), "A");
+        assert!(c.remove_profile(0)); // 删第 0 套（active 自己）→ 新的第 0 套
+        assert_eq!(c.profile_name(), "A");
+        assert!(!c.remove_profile(0), "最后一套删不掉");
+        assert_eq!(c.profiles.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_and_rename_keep_switch_profile_targets_in_sync() {
+        use super::{Action, ActionType};
+        use crate::layout::Slot;
+        let mut c = Config::default();
+        c.add_profile("Work");
+        let mut sw = Action::none();
+        sw.kind = ActionType::SwitchProfile;
+        sw.arg = "Work".into();
+        c.profiles[0].set_short(Slot::Home, sw);
+        let name = c.unique_profile_name("Work");
+        let at = c.duplicate_profile(2, name).unwrap();
+        assert_eq!(c.profiles[at].name, "Work 2");
+        assert_eq!(c.active, at);
+        assert!(!c.rename_profile(at, "Work"), "重名要拒绝");
+        assert!(!c.rename_profile(at, "   "), "空名要拒绝");
+        assert!(c.rename_profile(2, "Office"));
+        assert_eq!(c.profiles[0].get(Slot::Home).unwrap().short.arg, "Office");
+        assert_eq!(super::today().len(), 10, "today(): {}", super::today());
+        assert_eq!(super::now_min().len(), 16, "now_min(): {}", super::now_min());
     }
 
     #[test]
