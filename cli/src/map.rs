@@ -30,8 +30,8 @@ pub fn run() -> anyhow::Result<()> {
                 if exclusive && (msg.contains("privilege") || msg.contains("0xE00002C1")) {
                     println!("独占打开被拒（需要 root），退回共享模式。");
                     println!("注意：共享模式下按键会同时被系统收到 —— 方向键会滚动、麦克风键会开 Spotlight。");
-                    println!("想避免的话用: sudo {} --map --exclusive\n",
-                             std::env::args().next().unwrap_or_default());
+                    // 别建议 sudo：root 不在图形登录会话里，反而连设备都打不开（见 CLAUDE.md）
+                    println!("（独占打开普通用户做不到，sudo 也不行 —— 忍一下即可，不影响测绘结果）\n");
                     exclusive = false;
                     continue;
                 }
@@ -56,8 +56,9 @@ pub fn run() -> anyhow::Result<()> {
     let mut map: HashMap<Slot, Key> = HashMap::new();
     let mut dup: Vec<(Slot, Slot, Key)> = Vec::new();
 
-    for slot in Slot::ALL {
-        print!("  [{:>2}/21] 请按  {:<12} ", map.len() + 1, slot.label());
+    let total = Slot::ALL.len();
+    for (i, slot) in Slot::ALL.into_iter().enumerate() {
+        print!("  [{:>2}/{total}] 请按  {:<12} ", i + 1, slot.label());
         let _ = std::io::stdout().flush();
 
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -70,9 +71,9 @@ pub fn run() -> anyhow::Result<()> {
                             got = Some(k);
                         }
                     }
+                    // 仿品几秒不按就断链、按键即重连，Runtime 自己会抓回来 —— 不中断测绘
                     Event::Disconnected(e) => {
-                        println!("\n  连接断开: {e}");
-                        return Ok(());
+                        println!("\n  （连接断开: {e}，按键会唤醒它并自动重连，继续）");
                     }
                     _ => {}
                 }
@@ -111,9 +112,10 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     rt.stop();
+    crate::restore_app_remap();
 
     println!("{}", "─".repeat(64));
-    println!("测绘完成：{}/21 个键有 usage", map.len());
+    println!("测绘完成：{}/{total} 个键有 usage", map.len());
     if !dup.is_empty() {
         println!("\n⚠ 有重复（同一个 usage 被多个位置记到，说明其中一次记错了）：");
         for (a, b, k) in &dup {

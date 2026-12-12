@@ -60,12 +60,32 @@ impl Report {
         body.push_str("\n\n--- 机器可读（后续脚本读这段）---\n{\n");
         for (i, (k, v)) in self.facts.iter().enumerate() {
             let comma = if i + 1 == self.facts.len() { "" } else { "," };
-            body.push_str(&format!("  {:?}: {:?}{comma}\n", k, v));
+            body.push_str(&format!("  {}: {}{comma}\n", json_str(k), json_str(v)));
         }
         body.push_str("}\n");
         std::fs::write(&path, body).ok()?;
         Some(path)
     }
+}
+
+/// 按 JSON 规则转义一个字符串（带引号）。Rust 的 `{:?}` 会把控制字符写成 `\u{1b}`
+/// 这种非 JSON 转义，后续脚本解析会炸。cli 没依赖 serde_json，手写最小实现。
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn dirs_downloads() -> Option<std::path::PathBuf> {
@@ -200,7 +220,7 @@ pub fn run() -> anyhow::Result<()> {
             firevibe_core::hidremap::clear();
             std::process::exit(130);
         }
-        libc::signal(libc::SIGINT, on_sigint as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
     }
     let mut r = Report::new();
     r.say("");
@@ -229,6 +249,10 @@ pub fn run() -> anyhow::Result<()> {
     let mut cfg = Config::default();
     cfg.settings.device_vid = Some(format!("0x{:04x}", dev.vid));
     cfg.settings.device_pid = Some(format!("0x{:04x}", dev.pid));
+    // 探测不需要切系统默认输入设备。开着的话 B 段按住期间 Ctrl-C 会把默认输入停在
+    // FireVibe Mic 上（所有 app 的麦克风哑掉），而这份内存配置的 prev_input_id 从不落盘，
+    // 下次启动 app 也不会还原。
+    cfg.settings.auto_switch_input = false;
     // ⚠️ 别用独占(seize)打开 —— 那需要 root，普通用户会 privilege violation(0xE00002C1)。
     // Spotlight 改在测麦克风那步用临时按键重映射抑制（见 step4_mic）。
     let (rt, rx) = Runtime::new(cfg);
@@ -289,11 +313,9 @@ fn step0_env(r: &mut Report) {
     r.fact("macOS", ver);
 
     // FireVibe 开着会占住设备，两个进程抢同一个 HID 句柄必然有一个失败
-    let running = std::process::Command::new("pgrep")
-        .args(["-f", "FireVibe.app"])
-        .output()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false);
+    // 精确匹配进程名；`pgrep -f FireVibe.app` 会误报（编辑器里开着的文件、从 app 包
+    // 路径启动的 firectl 自己都会命中）
+    let running = crate::app_is_running();
     if running {
         r.say("  ⚠ FireVibe 正开着 —— 它占着遥控器，这次探测会打不开设备。");
         r.say("    请先完全退出 FireVibe（菜单栏 › 退出）再重跑本命令。");
@@ -385,7 +407,7 @@ fn step2_descriptor(r: &mut Report, rt: &Runtime) {
 }
 
 // ── 第 3 步：逐键认键，直接落盘 ──
-fn step3_keys(r: &mut Report, rt: &Runtime, rx: &Receiver<Event>) -> Vec<(Slot, Key)> {
+fn step3_keys(r: &mut Report, _rt: &Runtime, rx: &Receiver<Event>) -> Vec<(Slot, Key)> {
     r.say("\n───── ② 记下每个按键 ─────");
     r.say("  会依次点名，按下即记录并前进；遥控器上没有的键等 6 秒自动跳过。");
     r.say("  ⚠️ 认到的键**只先记在报告里**，最后会单独问你要不要写进 FireVibe 配置。");
@@ -528,46 +550,6 @@ fn watch(
     (total, audio, counts)
 }
 
-// ── 第 4 步：按住麦克风键（被动） ──
-/// 一轮：先发一条命令（可选）→ 静观几秒 → 让人按住 8 秒。
-/// 返回这一轮收到的音频帧数。
-fn hold_round(
-    r: &mut Report,
-    rt: &Runtime,
-    rx: &Receiver<Event>,
-    name: &str,
-    pre: Option<Vec<u8>>,
-    idle_watch: u64,
-) -> u64 {
-    if let Some(b) = pre {
-        let hex: String = b.iter().map(|x| format!("{x:02X} ")).collect();
-        r.say(format!("  先发 {}", hex.trim_end()));
-        rt.send_report(b);
-        std::thread::sleep(Duration::from_millis(600));
-    }
-    let t0 = Instant::now();
-    let a0 = rt.status.audio_frames.load(Ordering::Relaxed);
-    if idle_watch > 0 {
-        // 不按键先看几秒：能自己吐流就说明麦克风是「热」的
-        r.say(format!("  先不要按键，静观 {idle_watch} 秒…"));
-        watch(r, rt, rx, idle_watch, t0);
-        let idle = rt.status.audio_frames.load(Ordering::Relaxed) - a0;
-        r.say(format!(
-            "  没按键的这 {idle_watch} 秒收到 {idle} 帧{}",
-            if idle > 0 { "（麦克风是热的，这很费电）" } else { "" }
-        ));
-    }
-    let b0 = rt.status.audio_frames.load(Ordering::Relaxed);
-    wait_enter(&format!("  【{name}】按回车，然后**立刻按住麦克风键说话**，8 秒… "));
-    while rx.try_recv().is_ok() {}
-    watch(r, rt, rx, 8, t0);
-    println!("  ↑ 松开麦克风键");
-    watch(r, rt, rx, 2, t0);
-    let got = rt.status.audio_frames.load(Ordering::Relaxed) - b0;
-    r.say(format!("  【{name}】按住期间收到 {got} 帧"));
-    got
-}
-
 /// 麦克风探测 —— **两段对照**，因为遥控器有两种开麦模型：
 ///
 ///   A 热麦克风（如 0x0421）：主机发 `MIC_ON [F2,01,01]` 就一直吐流，**跟按键无关**。
@@ -659,9 +641,9 @@ fn step4_mic(r: &mut Report, rt: &Runtime, rx: &Receiver<Event>) -> (u64, f32, V
     match model {
         "热麦克风" => r.say("    麦克风键用「点一下」模式即可。"),
         "按住才出流（PTT）" => {
-            r.say("    麦克风键必须绑在**短按槽 + 按住模式**。");
-            r.say("    绑长按槽会漏掉按下那一下（麦克风键漏给系统会弹 Spotlight），");
-            r.say("    而且开头一截音频也丢。");
+            r.say("    语音动作配在麦克风键的**长按**槽（长按 = 按住说话），短按留空；");
+            r.say("    短按为空时 FireVibe 按下即触发长按动作，不等阈值，开头的话不会丢。");
+            r.say("    （app 的动作编辑器在这类遥控器上也不会在短按槽里提供语音动作。）");
         }
         "两段都出流" => r.say("    按热麦克风用即可。"),
         _ => {

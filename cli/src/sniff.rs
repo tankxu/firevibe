@@ -45,10 +45,8 @@ pub fn run() -> anyhow::Result<()> {
                     n += 1;
                     println!("[{t:6.2}] 按键    {k}   {}", k.id());
                 }
-                Event::Disconnected(e) => {
-                    println!("连接断开: {e}");
-                    return Ok(());
-                }
+                // 仿品几秒不按就断链，Runtime 自动抓回 —— 记一行，继续嗅
+                Event::Disconnected(e) => println!("[{t:6.2}] 连接断开: {e}（等它醒来自动重连）"),
                 Event::Log(s) => println!("[{t:6.2}] · {s}"),
                 _ => {}
             }
@@ -57,6 +55,7 @@ pub fn run() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     rt.stop();
+    crate::restore_app_remap();
 
     println!("{}", "─".repeat(70));
     println!("共 {n} 条事件，去重后 {} 种：\n", seen.len());

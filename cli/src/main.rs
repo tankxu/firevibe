@@ -1,5 +1,4 @@
 //! 无界面版：在做 GUI 之前把引擎跑通，也用于排障。
-mod adapt;
 mod map;
 mod probeall;
 mod sniff;
@@ -25,9 +24,42 @@ fn ctrlc_like<F: Fn() + Send + 'static>(f: F) -> anyhow::Result<()> {
                 }
             }
         }
-        libc::signal(libc::SIGINT, on_sigint as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
     }
     Ok(())
+}
+
+/// FireVibe.app 在不在跑。用进程名精确匹配，别用 `pgrep -f FireVibe.app` ——
+/// 那会匹配任何命令行里带这串的进程（编辑器里打开的文件、从 app 包路径起的 firectl 自己）。
+pub fn app_is_running() -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", "firevibe"])
+        .output()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+/// 走 Runtime 的诊断命令开始前提醒：app 开着时两个进程读同一台设备，报文可能只送到一个。
+pub fn warn_if_app_running() {
+    if app_is_running() {
+        println!("⚠ FireVibe.app 正在运行。两个进程读同一台 HID 设备时，报文可能只送到其中一个，");
+        println!("  本命令可能一条都收不到。建议先退出 app（菜单栏图标 › 退出）再跑。\n");
+    }
+}
+
+/// `Runtime::stop()` 会清**全局**的 hidutil 按键映射 —— 那是 app 下发的、麦克风键变修饰键
+/// 的那条。CLI 退出时若 app 还在跑，把它按 app 配置补回去，别让麦克风键突然又弹 Spotlight。
+pub fn restore_app_remap() {
+    if !app_is_running() {
+        return;
+    }
+    let cfg = Config::load();
+    if let Some(k) = cfg.mic_remap_key() {
+        match firevibe_core::hidremap::apply(&k) {
+            Ok(_) => println!("（FireVibe.app 还在跑，已把麦克风键的硬件映射 {k} 补回去）"),
+            Err(e) => println!("（补回 FireVibe 的硬件映射失败：{e}）"),
+        }
+    }
 }
 
 /// 强制开麦 + 送流，实时看电平。**不看按键怎么配的** ——
@@ -287,9 +319,13 @@ fn mic_off_test() -> anyhow::Result<()> {
         }
         n
     };
-    let arm = |dev: &hidapi::HidDevice| {
-        let _ = dev.write(&[0xF2, 0x01, 0x01]); // 已知有效的开麦
+    // 对设备的写一律看返回值：没授权时 SetReport 被 TCC 拒，基线必 0 帧，
+    // 不看返回值会把权限问题当成「麦克风没在吐流」。
+    let arm = |dev: &hidapi::HidDevice| -> anyhow::Result<()> {
+        dev.write(&[0xF2, 0x01, 0x01]) // 已知有效的开麦
+            .map_err(|e| anyhow::anyhow!("HID_NOT_PERMITTED: 写 MIC_ON 失败：{e}"))?;
         std::thread::sleep(Duration::from_millis(800));
+        Ok(())
     };
 
     // 候选关麦命令
@@ -299,7 +335,7 @@ fn mic_off_test() -> anyhow::Result<()> {
     ];
 
     println!("先开麦，测基线帧率（应 ~50/秒）…");
-    arm(&dev);
+    arm(&dev)?;
     let base = count(&dev, 3.0);
     println!("  基线 {} 帧 / 3秒 = {:.0}/秒\n", base, base as f32 / 3.0);
     if base < 30 {
@@ -308,7 +344,7 @@ fn mic_off_test() -> anyhow::Result<()> {
     }
 
     for (label, cmd) in candidates {
-        arm(&dev); // 每轮先确保在开麦态
+        arm(&dev)?; // 每轮先确保在开麦态
         let _ = count(&dev, 1.0); // 稳定一下
         let w = dev.write(cmd);
         std::thread::sleep(Duration::from_millis(600)); // 给停流留反应时间
@@ -372,6 +408,7 @@ fn key_trace() -> anyhow::Result<()> {
     }
     rt.trace_keys.store(false, Ordering::Relaxed);
     rt.stop();
+    restore_app_remap();
     println!("{}", "─".repeat(60));
     println!("把上面整段发回来。");
     Ok(())
@@ -654,192 +691,6 @@ fn mic_listen() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 一条命令跑完麦克风适配检查，全程在终端里给提示和倒计时。
-///
-/// 分三段，用来把两种开麦模型和「压根不出流」区分开：
-///   ① 静默基线    —— 什么都不发、不碰遥控器
-///   ② 热麦克风     —— 发 MIC_ON，仍然不碰遥控器（0x0421 这时就该出流）
-///   ③ 按住         —— 按住物理麦克风键说话（0x0425 只有这时才出流）
-/// 顺带解码算音量，分清「没帧」和「有帧但近乎静音」。
-fn mic_check() -> anyhow::Result<()> {
-    use firevibe_core::device::{MIC_OFF, MIC_ON};
-    use std::io::Write;
-    use std::time::{Duration, Instant};
-
-    println!("\n  FireVibe 麦克风适配检查");
-    println!("  ─────────────────────────────────────────\n");
-
-    // app 也在读同一台设备时，报告可能只送到其中一个进程
-    let app_running = std::process::Command::new("pgrep")
-        .args(["-f", "FireVibe.app/Contents/MacOS/firevibe"])
-        .output()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false);
-    if app_running {
-        println!("  ⚠ FireVibe.app 正在运行。两个进程读同一台 HID 设备时，报告可能只");
-        println!("    送到其中一个。这一步测出 0 帧的话，先退出 app 再跑一次。\n");
-    }
-
-    let cfg = firevibe_core::config::Config::load();
-    let (vid, pid) = cfg.device_ids();
-    let mut api = hidapi::HidApi::new()?;
-    #[cfg(target_os = "macos")]
-    api.set_open_exclusive(false);
-
-    // ── 等设备 ──
-    print!("  ① 等遥控器上线 —— 按一下它上面任意一个键唤醒 ");
-    std::io::stdout().flush().ok();
-    let mut waited = 0u32;
-    let (path, label) = loop {
-        let pick = api
-            .device_list()
-            .find(|d| d.vendor_id() == vid && d.product_id() == pid && d.usage_page() == 0x00ff)
-            .or_else(|| {
-                api.device_list()
-                    .find(|d| d.vendor_id() == vid && d.product_id() == pid)
-            });
-        if let Some(d) = pick {
-            break (
-                d.path().to_owned(),
-                format!(
-                    "{} 0x{vid:04x}/0x{pid:04x} usage_page 0x{:04x}",
-                    d.product_string().unwrap_or("?"),
-                    d.usage_page()
-                ),
-            );
-        }
-        if waited >= 120 {
-            println!();
-            anyhow::bail!("等了 120 秒没等到 0x{vid:04x}/0x{pid:04x}");
-        }
-        print!(".");
-        std::io::stdout().flush().ok();
-        std::thread::sleep(Duration::from_secs(1));
-        waited += 1;
-        api.refresh_devices()?;
-    };
-    println!("\n     ✓ {label}\n");
-
-    let dev = api.open_path(&path)?;
-    dev.set_blocking_mode(false).ok();
-
-    let mut dec = opus::Decoder::new(16_000, opus::Channels::Mono)
-        .map_err(|e| anyhow::anyhow!("opus 解码器建不起来：{e}"))?;
-    let mut pcm = vec![0i16; 320 * 6];
-
-    // 跑一段：secs 秒，keepalive 决定要不要每秒重发 MIC_ON。
-    // 返回 (0xF0 帧数, 峰值, RMS, 解码失败数, 见到的其它 report id)
-    let mut run = |dev: &hidapi::HidDevice,
-                   dec: &mut opus::Decoder,
-                   secs: u64,
-                   keepalive: bool,
-                   hint: &str|
-     -> (u32, i32, f64, u32, Vec<u8>) {
-        let (mut frames, mut peak, mut sumsq, mut nsamp, mut errs) = (0u32, 0i32, 0f64, 0u64, 0u32);
-        let mut others: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 128];
-        let start = Instant::now();
-        let mut next_ka = start + Duration::from_secs(1);
-        let mut next_tick = start;
-        while start.elapsed() < Duration::from_secs(secs) {
-            let now = Instant::now();
-            if keepalive && now >= next_ka {
-                let _ = dev.write(&MIC_ON);
-                next_ka += Duration::from_secs(1);
-            }
-            if now >= next_tick {
-                let left = secs - start.elapsed().as_secs().min(secs);
-                print!("\r     {hint}  还剩 {left:>2}s   已收 {frames} 帧   ");
-                std::io::stdout().flush().ok();
-                next_tick += Duration::from_secs(1);
-            }
-            if let Ok(len) = dev.read_timeout(&mut buf, 20) {
-                if len > 0 {
-                    if buf[0] == 0xF0 {
-                        frames += 1;
-                        match dec.decode(&buf[1..len], &mut pcm, false) {
-                            Ok(got) => {
-                                for &v in &pcm[..got] {
-                                    let a = (v as i32).abs();
-                                    if a > peak {
-                                        peak = a;
-                                    }
-                                    sumsq += (v as f64) * (v as f64);
-                                }
-                                nsamp += got as u64;
-                            }
-                            Err(_) => errs += 1,
-                        }
-                    } else if !others.contains(&buf[0]) {
-                        others.push(buf[0]);
-                    }
-                }
-            }
-        }
-        let rms = if nsamp > 0 {
-            (sumsq / nsamp as f64).sqrt()
-        } else {
-            0.0
-        };
-        print!("\r                                                                   \r");
-        (frames, peak, rms, errs, others)
-    };
-
-    // ── ② 静默基线 ──
-    println!("  ② 静默基线（5 秒）—— 请**不要碰遥控器**");
-    let (a_n, ..) = run(&dev, &mut dec, 5, false, "     静默中");
-    println!("     → {a_n} 帧\n");
-
-    // ── ③ 热麦克风 ──
-    println!("  ③ 热麦克风测试（6 秒）—— 发 MIC_ON，仍然**不要碰遥控器**");
-    let _ = dev.write(&MIC_ON);
-    let (b_n, b_pk, ..) = run(&dev, &mut dec, 6, true, "     已发 MIC_ON");
-    let _ = dev.write(&MIC_OFF);
-    println!("     → {b_n} 帧\n");
-
-    // ── ④ 按住 ──
-    println!("  ④ 按住测试（12 秒）—— 请**按住麦克风键，正常音量说话**");
-    println!("     按住 3 秒松开，重复三四次");
-    let (c_n, c_pk, c_rms, c_err, c_other) = run(&dev, &mut dec, 12, false, "     请按住说话");
-    println!("     → {c_n} 帧");
-    if c_n > 0 {
-        let pdb = 20.0 * ((c_pk.max(1) as f64) / 32767.0).log10();
-        let rdb = 20.0 * (c_rms.max(1.0) / 32767.0).log10();
-        println!("       ≈ {:.2}s 音频   RMS {rdb:.1} dBFS   峰值 {pdb:.1} dBFS", c_n as f32 * 0.02);
-        if c_err > 0 {
-            println!("       ⚠ {c_err} 帧解码失败 —— 音频格式可能和官方那台不一样");
-        }
-    }
-    if !c_other.is_empty() {
-        println!("       另见 report {c_other:02X?}");
-    }
-
-    // ── 结论 ──
-    println!("\n  ─────────────────────────────────────────");
-    if b_n > 5 && c_n <= b_n / 4 {
-        println!("  结论：**热麦克风** —— 发 MIC_ON 就一直出流，跟按键无关。");
-        println!("  配置：麦克风键用「点一下」模式即可。");
-    } else if c_n > 5 && b_n <= 5 {
-        println!("  结论：**按住才出流（PTT）** —— MIC_ON 无效，必须按住物理麦克风键。");
-        println!("  配置：麦克风键必须放在**短按槽 + 按住模式**；");
-        println!("        放长按槽会漏掉按下那一下（弹 Spotlight），开头音频也丢。");
-    } else if b_n > 5 && c_n > 5 {
-        println!("  结论：两种都出流。按热麦克风用即可。");
-    } else {
-        println!("  结论：**一帧都没有。** 依次排查：");
-        println!("    · 刚才第 ④ 步真的按住麦克风键了吗（不是点一下）");
-        if app_running {
-            println!("    · 退出 FireVibe.app 再跑一次（两个进程抢同一台设备）");
-        }
-        println!("    · 遥控器是不是「蓝牙连着但 HID 管道死了」—— 重新配对一次");
-        println!("    · 静默基线也是 0 帧属正常；但连按键都收不到就是链路问题");
-    }
-    let _ = dev.write(&MIC_OFF);
-    let _ = b_pk;
-    println!();
-    Ok(())
-}
-
 /// 从内置码库挑一条红外码发出去。用来在没绑按键的情况下直接验发射通路。
 ///
 /// 用法：`firectl --ir-blast "daikin arc480a41" COOL`
@@ -889,6 +740,15 @@ fn ir_blast_cmd(args: &[String]) -> anyhow::Result<()> {
 
 /// 把一条码编译成表并交给 helper 发出去
 fn ir_send(code: &firevibe_core::ir::IrCode) -> anyhow::Result<()> {
+    // 一次性发射（blast）只有原厂那派实现了；仿品（PTT 型）对 blast 表照样回 0x02
+    // 却什么都不发（见 core/src/irtable.rs 顶部注释）—— 打印「回执正常」纯属误导。
+    // 它的红外只能走键位表写入，那条路在 app 里按动作配置。
+    if Config::load().settings.mic_model.is_ptt() {
+        anyhow::bail!(
+            "这台遥控器（按住才出流那派）不支持一次性发射（blast），红外要走键位表写入 —— \
+             请在 FireVibe 里给按键配「红外遥控」动作，保存后会写进遥控器。"
+        );
+    }
     // scanId 是「这一行挂在哪个物理键上」。一次性发射理论上无所谓，但这是目前
     // 唯一还在猜的参数，留个口子好扫。
     let scan_id: u8 = std::env::var("IRBLAST_SCANID")
@@ -901,13 +761,15 @@ fn ir_send(code: &firevibe_core::ir::IrCode) -> anyhow::Result<()> {
 
     // 蓝牙那半交给独立小进程 —— 和 app 里走的是同一个 helper
     // FIREVIBE_IRBLAST 可以指到新编的 helper，改 helper 不用整包重签
-    let exe = std::env::var("FIREVIBE_IRBLAST")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| "/Applications/FireVibe.app/Contents/MacOS/irblast".into());
+    // 查找顺序和 runtime 的 ir_blaster_path() 一致：环境变量 → 本可执行文件旁边 →
+    // 装好的 app 包里。
+    let exe = ir_blaster_path().ok_or_else(|| {
+        anyhow::anyhow!(
+            "找不到 irblast —— 先跑一次 ./package.sh 并装到 /Applications，\
+             或用 FIREVIBE_IRBLAST 指到它"
+        )
+    })?;
     let exe = exe.as_path();
-    if !exe.is_file() {
-        anyhow::bail!("找不到 {} —— 先跑一次 ./package.sh 并装到 /Applications", exe.display());
-    }
     // 蓝牙外设名。命令行里没有 runtime 在跑，battery::target_name() 是空的，
     // 所以直接从系统里找一台带 KeyMap 服务的遥控器 —— 让 helper 自己按名字挑。
     let dev = std::env::var("FIREVIBE_BT_NAME").unwrap_or_else(|_| "BLE".into());
@@ -929,6 +791,25 @@ fn ir_send(code: &firevibe_core::ir::IrCode) -> anyhow::Result<()> {
         println!("✗ 退出码 {:?}（上面几行是它卡在哪一步）", st.code());
     }
     Ok(())
+}
+
+/// irblast helper 在哪。和 `runtime.rs::ir_blaster_path()` 同一套顺序，多一条
+/// 「装好的 app 包」兜底（命令行多半是裸二进制，旁边没有 helper）。
+fn ir_blaster_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("FIREVIBE_IRBLAST") {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let p = exe.with_file_name("irblast");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let p = std::path::PathBuf::from("/Applications/FireVibe.app/Contents/MacOS/irblast");
+    p.is_file().then_some(p)
 }
 
 fn mic_probe() -> anyhow::Result<()> {
@@ -1062,32 +943,89 @@ fn perm_help() {
     eprintln!("（日常使用不受影响：FireVibe.app 有自己的授权，装好即用。）");
 }
 
+/// 全部选项 + 一句说明。`--help` 从这里生成，未知选项也按这里判。
+/// 说明为空的只做放行（别名之类），不出现在帮助里。以 `=` 结尾的是 `--k=v` 形式。
+const KNOWN: &[(&str, &str)] = &[
+    ("--help", "显示本帮助"),
+    ("-h", ""),
+    ("--probe-all", "★换遥控器就跑这个：一条命令走完全套（选设备→认键→麦克风→电量），生成报告文件"),
+    ("--probe-mic", "旧名，等同 --probe-all"),
+    ("--adapt", "旧名，等同 --probe-all（旧版会不问就写配置，已并入）"),
+    ("--mic-check", "已并入 --probe-all 的第 ③ 步，只打印提示"),
+    ("--disconnect", "断开遥控器的 BLE 链路让它真睡（省电；按任意键即醒）"),
+    ("--linkcheck", "读某个 collection 30 秒数报文。不走 Runtime，用来分清「app 的 bug」和「这台机器读不到 HID」"),
+    ("--hid-list", "列出所有 HID 设备的 VID/PID（--all：不去重，列出每个 collection）"),
+    ("--all", "配合 --hid-list"),
+    ("--map", "按键测绘：逐个记录每个物理键的真实 HID usage"),
+    ("--sniff", "原始 report 嗅探：打印每一条报文（含 vendor 0xEF/0xF1），60 秒"),
+    ("--keys", "按键边沿追踪：每个键的按下/松开带时间戳，诊断长按瞬断"),
+    ("--descriptor", "打印 HID 报告描述符后退出"),
+    ("--tap", "看系统把遥控器按键翻译成了什么事件（只打印非字符键）"),
+    ("--watch-mods", "盯修饰键事件流：遥控器触发一次、真键盘按一次，并排比"),
+    ("--modcmp", "修饰键对照：真键盘按一次 + 我们合成一次，比 tap 看到的原始字段（可跟键名）"),
+    ("--mic", "强制开麦并送流进虚拟声卡，实时看电平。只测音频链路，不看按键怎么配"),
+    ("--hold", "配合 --mic：同时按住一个快捷键（模拟「按住说话 + 触发第三方工具」）"),
+    ("--mic-listen", "开麦蹲 N 秒（默认 20），按 report id 统计收到什么；--no-cmd 一条命令都不发只靿按键"),
+    ("--no-cmd", "配合 --mic-listen：对照组，不发任何命令"),
+    ("--secs=", "配合 --mic-listen：观察秒数，如 --secs=30"),
+    ("--collection-test", "逐个 collection 发 MIC_ON，数 0xF0 帧"),
+    ("--mic-off-test", "实测哪条关麦命令真能停流"),
+    ("--mic-probe", "开麦载荷探测：在已知命令通道 0xF2 上逐个试变体，看哪个能起流"),
+    ("--battery", "用 GetReport 主动读电量报文 0x03"),
+    ("--ir-blast", "从内置码库挑一条红外码发出去：--ir-blast <设备搜索词> [按键名]（仅原厂那派）"),
+    ("--run", "直接执行某个位置配置好的动作：--run <位置>:<short|long>，如 mic:long"),
+    ("--type", "把一段文字打进当前前台 app，验证注入链路"),
+    ("--inputs", "列出可用输入设备并标出当前默认"),
+    ("--set-input", "切换系统默认输入设备：--set-input <名字前缀>"),
+    ("--list-devices", "列出音频输出设备"),
+    ("--loopback-test", "虚拟声卡自检：往输出端写测试音、从输入端录回（可跟设备名）"),
+    ("--feed-tone", "持续往虚拟声卡灌测试音，看第三方工具跟不跟系统默认输入（可跟设备名）"),
+    ("--pin-input", "配合 --feed-tone：同时把系统默认输入固定成该设备，Ctrl-C 还原"),
+    ("--config", "只读加载一次配置并打印摘要（会跑迁移）"),
+    ("--device", "默认模式：覆盖输出设备前缀"),
+    ("--mode", "默认模式：覆盖送流方式 gate|always"),
+    ("--gain", "默认模式：覆盖增益倍数"),
+    ("--no-voice", "默认模式：只测按键，不建语音链路"),
+    ("--exclusive", "独占打开设备。⚠ 需要 root，普通用户会报 privilege violation(0xE00002C1)；别用 sudo"),
+];
+
 fn run_cli() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     become_self_responsible();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    // 取 `--flag 值`。下一个词若也是 `--xxx` 就不算值 —— 否则 `--device --no-voice`
+    // 会把 `--no-voice` 当设备名。
     let val = |f: &str| {
         args.iter()
             .position(|a| a == f)
             .and_then(|i| args.get(i + 1))
+            .filter(|v| !v.starts_with("--"))
             .cloned()
+    };
+    // 必须带值的选项：缺值直接报错退出，别静默掉进默认引擎模式
+    // （那正是 KNOWN 白名单要防的「以为在跑别的命令」）。
+    let need = |f: &str| -> anyhow::Result<Option<String>> {
+        if !has(f) {
+            return Ok(None);
+        }
+        match val(f) {
+            Some(v) => Ok(Some(v)),
+            None => {
+                eprintln!("{f} 后面要跟一个值。跑 `firectl --help` 看用法。");
+                std::process::exit(2);
+            }
+        }
     };
 
     // 未知选项直接报错 —— 别让拼错的命令（比如 --proble-all）静默掉进默认引擎模式
     // （那会加载 app 配置、跑起来，用户还以为在跑自己想要的命令）。
-    const KNOWN: &[&str] = &[
-        "--help", "-h", "--list-devices", "--exclusive", "--device", "--mode", "--gain",
-        "--no-voice", "--descriptor", "--probe-all", "--probe-mic", "--keys", "--mic-off-test", "--mic-probe",
-        "--adapt", "--map", "--sniff", "--tap", "--watch-mods", "--modcmp", "--mic", "--hold",
-        "--run", "--type", "--inputs", "--set-input", "--config", "--battery", "--hid-list",
-        "--loopback-test", "--feed-tone", "--pin-input", "--all", "--collection-test", "--mic-listen", "--no-cmd", "--secs", "--mic-check", "--ir-blast", "--linkcheck", "--disconnect",
-    ];
+    // ⚠️ 帮助文本从这张表生成：加一个 `has("--xxx")` 分支就在这里加一行，两边不会再漂移。
     if let Some(bad) = args.iter().find(|a| {
         a.starts_with("--")
-            && !KNOWN.contains(&a.as_str())
+            && !KNOWN.iter().any(|(k, _)| *k == a.as_str())
             // 带值的参数按前缀放行，如 --secs=30
-            && !KNOWN.iter().any(|k| a.starts_with(&format!("{k}=")))
+            && !KNOWN.iter().any(|(k, _)| k.ends_with('=') && a.starts_with(k))
     }) {
         eprintln!("未知选项：{bad}");
         // 用编辑距离挑最接近的做「是不是想输」提示
@@ -1104,8 +1042,13 @@ fn run_cli() -> anyhow::Result<()> {
             }
             prev[b.len()]
         }
-        if let Some(g) = KNOWN.iter().filter(|k| k.starts_with("--")).min_by_key(|k| edit_dist(k, bad)) {
-            if edit_dist(g, bad) <= 3 {
+        let bad_head = bad.split('=').next().unwrap_or(bad);
+        if let Some((g, _)) = KNOWN
+            .iter()
+            .filter(|(k, _)| k.starts_with("--"))
+            .min_by_key(|(k, _)| edit_dist(k.trim_end_matches('='), bad_head))
+        {
+            if edit_dist(g.trim_end_matches('='), bad_head) <= 3 {
                 eprintln!("是不是想输：{g} ？");
             }
         }
@@ -1114,41 +1057,24 @@ fn run_cli() -> anyhow::Result<()> {
     }
 
     if has("--help") || has("-h") {
+        println!("firectl [选项]\n");
+        for (k, desc) in KNOWN {
+            if desc.is_empty() {
+                continue; // 只做放行、不单独成行的（如 -h）
+            }
+            println!("  {k:<22} {desc}");
+        }
         println!(
-            "firectl [选项]\n\
-             \x20 --list-devices     列出音频输出设备\n\
-             \x20 --exclusive        独占打开设备（系统收不到原始按键）\n\
-             \x20 --device <前缀>    覆盖输出设备\n\
-             \x20 --mode gate|always 覆盖送流方式\n\
-             \x20 --gain <倍数>      覆盖增益\n\
-             \x20 --no-voice         只测按键\n\
-             \x20 --descriptor       打印 HID 报告描述符后退出\n\
-             \x20 --mic-probe        开麦载荷探测：在已知命令通道 0xF2 上逐个试，看哪个能起流\n\
-             \x20 --probe-all        ★换遥控器就跑这个：一条命令走完全套，生成报告文件\n\
-             \x20 --adapt            只做「选设备 + 逐键认键」（--probe-all 的子集）\n\
-             \x20 --probe-mic        旧名，等同 --probe-all\n\
-             \x20 --disconnect       断开遥控器的 BLE 链路让它真睡（省电；按任意键即醒）\n\
-\x20 --linkcheck        读某个 collection 30 秒，数报文（不走 Runtime，用来分清\n\
-\x20                    「app 的 bug」和「这台机器读不到 HID」）\n\
-\x20 --hid-list         列出所有 HID 设备的 VID/PID\n\
-             \x20 --map              按键测绘：逐个记录每个物理键的真实 HID usage\n\
-             \x20 --sniff            原始 report 嗅探：打印每一条报文（含 vendor 0xEF/0xF1）\n\
-             \x20 --keys             按键边沿追踪：每个键的按下/松开带时间戳，诊断长按瞬断\n\
-             \x20 --tap              看系统把遥控器按键翻译成了什么事件（只打印非字符键）\n\
-             \x20 --mic              强制开麦并送流进虚拟声卡，实时看电平。\n\
-             \x20                    只测音频链路，完全不看按键怎么配的。\n\
-             \x20 --mic --hold <键>  同时按住一个快捷键（模拟「按住说话 + 触发第三方工具」）\n\
-             \x20 --run <位置>:<short|long>  直接执行某个位置配置好的动作，比如 mic:long\n\
-             \x20 --inputs           列出可用输入设备并标出当前默认\n\
-             \x20 --set-input <前缀> 切换系统默认输入设备\n\
-             \n\
-             权限（重要）：\n\
+            "\n权限（重要）：\n\
              \x20 · 读写遥控器需要「输入监控」权限。firectl 会把自己声明为独立授权主体，\n\
              \x20   所以把 **firectl 本体**加进列表（不是终端），加一次任何终端都认。\n\
              \x20   系统设置 › 隐私与安全性 › 输入监控 → 点「+」→ 选中 firectl → 打开开关。\n\
              \x20 · 要的是「输入监控」，不是「辅助功能」。\n\
              \x20 · 首次报 not permitted 是正常的：照上面加一次即可，之后不再问。\n\
-             \x20 · 别用 sudo —— root 不在图形会话里，反而打不开设备。"
+             \x20 · 别用 sudo —— root 不在图形会话里，反而打不开设备。\n\
+             \n\
+             ⚠ 走 Runtime 的命令（默认模式、--sniff、--map、--keys、--descriptor）和 FireVibe.app\n\
+             \x20 同时读一台设备时，报文可能只送到其中一个 —— 先退出 app 再跑。"
         );
         return Ok(());
     }
@@ -1191,10 +1117,8 @@ fn run_cli() -> anyhow::Result<()> {
 
 
     if has("--mic-check") {
-        return mic_check();
-
-
-
+        println!("--mic-check 已并入 --probe-all（第 ③ 步就是两段麦克风对照），请跑：firectl --probe-all");
+        return Ok(());
     }
 
 
@@ -1211,6 +1135,7 @@ fn run_cli() -> anyhow::Result<()> {
     }
 
     if has("--keys") {
+        warn_if_app_running();
         return key_trace();
     }
 
@@ -1218,12 +1143,15 @@ fn run_cli() -> anyhow::Result<()> {
         return probeall::run();
     }
 
-    // 换一款遥控器：选设备 → 逐键认键 → 看报文，全程写进配置
+    // 旧的 --adapt 会不问一声就把设备和键位写进用户配置，和 probe-all「全程不写、末尾单独问」
+    // 的承诺正相反 —— 并掉，转给 probe-all。
     if has("--adapt") {
-        return adapt::run();
+        println!("（--adapt 已并入 --probe-all，直接往下跑；写配置会在末尾单独问你）");
+        return probeall::run();
     }
 
     if has("--map") {
+        warn_if_app_running();
         return map::run();
     }
 
@@ -1245,15 +1173,15 @@ fn run_cli() -> anyhow::Result<()> {
     }
 
     if has("--mic") {
-        return run_mic(val("--hold"));
+        return run_mic(need("--hold")?);
     }
 
-    if let Some(spec) = val("--run") {
+    if let Some(spec) = need("--run")? {
         return run_action_once(&spec);
     }
 
     // 排障用：把一段文字打进当前前台 app，验证注入链路
-    if let Some(t) = val("--type") {
+    if let Some(t) = need("--type")? {
         std::thread::sleep(Duration::from_millis(600));
         let inj = firevibe_core::inject::new_injector();
         eprintln!("辅助功能可用 = {}", inj.available());
@@ -1398,7 +1326,7 @@ fn run_cli() -> anyhow::Result<()> {
     if has("--linkcheck") {
         let cfg = firevibe_core::config::Config::load();
         let (vid, pid) = cfg.device_ids();
-        let mut api = hidapi::HidApi::new()?;
+        let api = hidapi::HidApi::new()?;
         // ⚠️ hidapi 在 macOS 上**默认独占(seize)打开**，而独占要 root：
         // 普通用户直接撞 `0xE00002C1 privilege violation`（和 CLAUDE.md 里
         // 「别用 cfg.exclusive」是同一个坑，只是这次踩在默认值上）。
@@ -1472,6 +1400,9 @@ fn run_cli() -> anyhow::Result<()> {
         let cfg = firevibe_core::config::Config::load();
         let (vid, pid) = cfg.device_ids();
         let api = hidapi::HidApi::new()?;
+        // hidapi 在 macOS 上默认独占(seize)打开，普通用户必报 privilege violation
+        #[cfg(target_os = "macos")]
+        api.set_open_exclusive(false);
         let dev = api.open(vid, pid)?;
         println!("设备 0x{vid:04x}/0x{pid:04x} 已打开\n");
         for (label, len) in [("2 字节缓冲", 2usize), ("8 字节缓冲", 8), ("64 字节缓冲", 64)] {
@@ -1549,7 +1480,7 @@ fn run_cli() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(prefix) = val("--set-input") {
+    if let Some(prefix) = need("--set-input")? {
         let want = prefix.to_lowercase();
         let d = firevibe_core::audio::input_devices()
             .into_iter()
@@ -1563,6 +1494,7 @@ fn run_cli() -> anyhow::Result<()> {
     }
 
     if has("--sniff") {
+        warn_if_app_running();
         return sniff::run();
     }
 
@@ -1583,16 +1515,25 @@ fn run_cli() -> anyhow::Result<()> {
     if has("--exclusive") {
         cfg.exclusive = true;
     }
-    if let Some(d) = val("--device") {
+    if let Some(d) = need("--device")? {
         cfg.voice.device = d;
     }
-    if let Some(m) = val("--mode") {
-        cfg.voice.mode = if m == "always" { VoiceMode::Always } else { VoiceMode::Gate };
+    if let Some(m) = need("--mode")? {
+        cfg.voice.mode = match m.as_str() {
+            "always" => VoiceMode::Always,
+            "gate" => VoiceMode::Gate,
+            other => anyhow::bail!("--mode 只认 gate 或 always，不认识 {other:?}"),
+        };
     }
-    if let Some(g) = val("--gain").and_then(|g| g.parse::<f32>().ok()) {
-        cfg.voice.gain = g;
+    if let Some(g) = need("--gain")? {
+        cfg.voice.gain = g
+            .parse::<f32>()
+            .ok()
+            .filter(|g| *g > 0.0)
+            .ok_or_else(|| anyhow::anyhow!("--gain 要一个正数，不认识 {g:?}"))?;
     }
     let no_voice = has("--no-voice");
+    warn_if_app_running();
 
     println!("配置: {}", firevibe_core::config::config_path().display());
     let (rt, rx) = Runtime::new(cfg);
@@ -1609,6 +1550,7 @@ fn run_cli() -> anyhow::Result<()> {
         println!("报告描述符 {} 字节:", d.len());
         println!("{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>());
         rt.stop();
+        restore_app_remap();
         return Ok(());
     }
 
@@ -1650,10 +1592,8 @@ fn run_cli() -> anyhow::Result<()> {
                 Event::Connected { product, serial } => {
                     println!("  已连接: {product}  SN {serial}")
                 }
-                Event::Disconnected(e) => {
-                    println!("  连接断开: {e}");
-                    return Ok(());
-                }
+                // 仿品几秒没按键就自己断链，Runtime 会自动抓回来 —— 这里只记一行，不退出
+                Event::Disconnected(e) => println!("  连接断开: {e}（等它醒来自动重连）"),
                 Event::Learned(k) => println!("  学习到: {k}"),
                 Event::KeyEdge { key, down } => {
                     println!("  {} {}", if down { "边沿↓" } else { "边沿↑" }, key)
@@ -1743,10 +1683,9 @@ fn run_modcmp(key: Option<String>) -> anyhow::Result<()> {
         println!("     NSEvent.modifierFlags 的 option    {}", y(ns));
     };
 
-    if !std::env::args().any(|a| a == "--synth-only") {
-        println!("① 现在用**真键盘**按住 {key} 三秒再松开…");
-        watch("真键盘", 5.0);
-    }
+    // 两边都要跑：只测合成那半边得出的结论被完整对照推翻过（见 CLAUDE.md 验证纪律）
+    println!("① 现在用**真键盘**按住 {key} 三秒再松开…");
+    watch("真键盘", 5.0);
 
     *phase.lock().unwrap() = "合成".into();
     println!("② 换我们合成一次…");
