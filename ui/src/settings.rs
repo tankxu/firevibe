@@ -67,14 +67,18 @@ impl FireVibe {
                             .child(switch_ui("sw-launch", launch).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     let v = !this.rt.cfg.read().settings.launch_at_login;
-                                    this.rt.cfg.write().settings.launch_at_login = v;
-                                    this.save();
+                                    // 先真的去写 LaunchAgent，成了再记进配置 —— 反过来的话
+                                    // 写失败开关还亮着，看着开了实际没开
                                     match firevibe_core::autostart::set(v) {
-                                        Ok(_) => this.toast(if v {
-                                            l2.toast_login_added()
-                                        } else {
-                                            l2.toast_login_removed()
-                                        }),
+                                        Ok(_) => {
+                                            this.rt.cfg.write().settings.launch_at_login = v;
+                                            this.save();
+                                            this.toast(if v {
+                                                l2.toast_login_added()
+                                            } else {
+                                                l2.toast_login_removed()
+                                            })
+                                        }
                                         Err(e) => this.toast(format!("{e}")),
                                     }
                                     cx.notify();
@@ -93,6 +97,7 @@ impl FireVibe {
                                         cx.listener(|this, _, _, cx| {
                                             this.rt.cfg.write().settings.lang = Lang::Zh;
                                             this.save();
+                                            this.apply_lang(cx);
                                             cx.notify();
                                         }),
                                     ))
@@ -101,6 +106,7 @@ impl FireVibe {
                                             cx.listener(|this, _, _, cx| {
                                                 this.rt.cfg.write().settings.lang = Lang::En;
                                                 this.save();
+                                                this.apply_lang(cx);
                                                 cx.notify();
                                             }),
                                         ),
@@ -158,7 +164,7 @@ impl FireVibe {
                                                 //（`mic_model == Unknown` 才开），而这会儿线程早就在跑了。
                                                 // 以前点「自动」什么都不会发生、也没人告诉用户，
                                                 // 看着就像这个选项没用。所以顺手重起一次 runtime 当场重探。
-                                                this.start_runtime(crate::StartWhy::Manual);
+                                                this.start_runtime(crate::StartWhy::Reprobe);
                                                 let m = this.l().toast_mic_reprobe();
                                                 this.toast(m);
                                                 cx.notify();
@@ -239,7 +245,9 @@ impl FireVibe {
                                         |this, _, _, cx| {
                                             let mut g = this.rt.cfg.write();
                                             g.settings.long_press_ms =
-                                                g.settings.long_press_ms.saturating_sub(50).max(150);
+                                                // 下限和 core 的 `long_press_ms()` 一致（120），
+                                                // 以前写 150：配置里是 <150 的值时点「−」会往上跳
+                                                g.settings.long_press_ms.saturating_sub(50).max(120);
                                             drop(g);
                                             this.save();
                                             cx.notify();
@@ -531,14 +539,18 @@ impl FireVibe {
         if let Err(e) = current.save_to(&backup) {
             self.toast(
                 self.l()
-                    .toast_config_import_failed(&format!("备份当前配置失败：{e:#}")),
+                    .toast_config_import_failed(&self.l().config_backup_failed(&format!("{e:#}"))),
             );
             return;
         }
+        // 导入的是「方案」，不是「这台机器」：别人分享的配置里带着对方的累计统计、
+        // 电量曲线、遥控器标识、开麦模型、红外表指纹、切走前的输入设备…… 这些全是
+        // 本机状态，整份覆盖会把本机的统计清零、还可能让 HID 线程去找一台不存在的遥控器。
+        let imported = Self::keep_local_state(imported, &self.rt.cfg.read());
         if let Err(e) = imported.save() {
             self.toast(
                 self.l()
-                    .toast_config_import_failed(&format!("写入配置失败：{e:#}")),
+                    .toast_config_import_failed(&self.l().config_write_failed(&format!("{e:#}"))),
             );
             return;
         }
@@ -561,30 +573,65 @@ impl FireVibe {
         self.toast(self.l().toast_config_reloaded());
     }
 
+    /// 导入时把本机状态从当前配置搬进导入的配置里（只拿对方的方案 / 键位 / 语音 / 界面设置）。
+    fn keep_local_state(mut imported: Config, cur: &Config) -> Config {
+        imported.stats = cur.stats.clone();
+        imported.settings.device_vid = cur.settings.device_vid.clone();
+        imported.settings.device_pid = cur.settings.device_pid.clone();
+        imported.settings.mic_model = cur.settings.mic_model;
+        imported.settings.ir_table_hash = cur.settings.ir_table_hash.clone();
+        imported.settings.prev_input_id = cur.settings.prev_input_id;
+        imported.settings.last_battery = cur.settings.last_battery;
+        imported.settings.onboarded = cur.settings.onboarded;
+        imported
+    }
+
     fn apply_live_config(&mut self, config: Config) {
-        let (old_device, old_gain, old_mode) = {
+        let (old_device, old_gain, old_mode, old_ids, old_excl) = {
             let current = self.rt.cfg.read();
             (
                 current.voice.device.clone(),
                 current.voice.gain,
                 current.voice.mode,
+                current.device_ids(),
+                current.exclusive,
             )
         };
         let voice_changed = old_device != config.voice.device
             || old_gain != config.voice.gain
             || old_mode != config.voice.mode;
+        // HID 线程是启动时按这两项打开设备的，变了只能重起一次
+        let hid_changed = old_ids != config.device_ids() || old_excl != config.exclusive;
         let launch = config.settings.launch_at_login;
 
         *self.rt.cfg.write() = config;
         let _ = self.rt.sync_hid_remap();
         let _ = firevibe_core::autostart::set(launch);
+        // 方案列表 / 当前方案可能整个换了：tray 菜单和图标旁的方案名跟着刷，
+        // 并 bump 代数让 pump 走一遍切方案的收尾
+        firevibe_core::tray::set_profiles();
+        firevibe_core::config::bump_profile_gen();
+        if hid_changed {
+            self.start_runtime(crate::StartWhy::Auto);
+        }
 
         // VoiceSink 在创建时固定设备和增益；这些值变了必须丢掉旧实例，让 pump
         // 在后台按新配置重建，否则看似加载成功、实际仍沿用旧声卡参数。
         if voice_changed {
             self.rt.stop_voice();
             self.voice_ready = false;
-            self.voice_rx = None;
+            // ⚠️ 别把 `voice_rx` 丢掉：它是 Some 说明有一条建 sink 的线程正在跑，
+            // 丢了 receiver 线程照样跑完、按**旧**配置把 sink 装上，`has_voice()`
+            // 一变 true pump 就再也不重建 —— 看着导入成功，实则沿用旧声卡。
+            // 留着 receiver 让 pump 正常收尾，另起一条线程稍后再拆一次：
+            // 那条在途的建好了也会被拆掉，pump 下一轮按新配置重建。
+            if self.voice_rx.is_some() {
+                let rt = self.rt.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    rt.stop_voice();
+                });
+            }
             self.loopback_at =
                 std::time::Instant::now() - std::time::Duration::from_secs(4);
         }

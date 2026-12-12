@@ -75,8 +75,73 @@ impl L {
             "VoiceDictate" => t!(self.0, "语音转文字", "Dictation"),
             "VoiceHotkey" => t!(self.0, "第三方语音输入", "Third-party voice"),
             "Record" => t!(self.0, "录音", "Record"),
+            "IrBlast" => t!(self.0, "红外遥控", "IR remote"),
+            "SwitchProfile" => t!(self.0, "切换方案", "Switch profile"),
             other => other,
         }.to_string()
+    }
+    /// 动作类型在编辑器 chip 上的名字（core 的 `ActionType::label()` 只有中文）
+    pub fn action_label(&self, k: firevibe_core::config::ActionType) -> &'static str {
+        use firevibe_core::config::ActionType as A;
+        match k {
+            A::None => t!(self.0, "无", "None"),
+            A::Key => t!(self.0, "映射按键", "Key"),
+            A::Text => t!(self.0, "输入文字", "Type text"),
+            A::OpenApp => t!(self.0, "打开应用", "Open app"),
+            A::AppleScript => "AppleScript",
+            A::Shell => t!(self.0, "执行命令", "Shell"),
+            A::Http => t!(self.0, "HTTP 请求", "HTTP request"),
+            A::VoicePtt => t!(self.0, "按住说话", "Push to talk"),
+            A::VoiceToggle => t!(self.0, "开始 / 停止说话", "Start / stop talking"),
+            A::VoiceHotkey => t!(self.0, "第三方语音输入", "Third-party voice"),
+            A::VoiceDictate => t!(self.0, "语音转文字", "Dictation"),
+            A::Record => t!(self.0, "录音", "Record"),
+            A::IrBlast => t!(self.0, "红外遥控", "IR remote"),
+            A::SwitchProfile => t!(self.0, "切换方案", "Switch profile"),
+        }
+    }
+    /// 动作类型的一句说明（编辑器参数区兜底）。中文沿用 core 的 `hint()` 原文。
+    pub fn action_hint(&self, k: firevibe_core::config::ActionType) -> &'static str {
+        use firevibe_core::config::ActionType as A;
+        match k {
+            A::None => t!(self.0, "按下时什么都不做", "Does nothing when pressed"),
+            A::Key => t!(self.0, "合成一次键盘按键，可带 cmd/shift/alt/ctrl", "Synthesizes one keystroke, optionally with cmd/shift/alt/ctrl"),
+            A::Text => t!(self.0, "把一段文字输入到当前焦点", "Types a piece of text into the focused field"),
+            A::OpenApp => t!(self.0, "按 bundle id、应用名或路径打开", "Opens an app by bundle id, name or path"),
+            A::AppleScript => t!(self.0, "跑一段 AppleScript，能驱动几乎所有 mac 应用", "Runs an AppleScript — drives almost any Mac app"),
+            A::Shell => t!(self.0, "交给 /bin/sh 执行", "Runs the command with /bin/sh"),
+            A::Http => t!(self.0, "按下时发一个 HTTP 请求（GET/POST），可配重试次数和超时", "Sends an HTTP request (GET/POST) on press, with optional retries and timeout"),
+            A::VoicePtt => t!(self.0, "按住时把麦克风送进虚拟声卡，松手停止", "While held, feeds the remote mic into the virtual sound card; stops on release"),
+            A::VoiceToggle => t!(self.0, "点一下开始送流，再点一下停止", "Tap to start streaming, tap again to stop"),
+            A::VoiceDictate => t!(self.0,
+                "用系统自带的离线语音识别把你说的话转成文字，打进当前焦点。不依赖第三方工具，也不动系统输入设备",
+                "Uses the system's offline speech recognizer to turn speech into text typed into the focused field. No third-party tool, and your input device is left alone"),
+            A::Record => t!(self.0,
+                "按住录音、松手保存到「下载」。录的是遥控器麦克风 —— 遥控器只在麦克风键按住时才出声，所以这个动作配在麦克风键的长按上才有用。录音状态只在本应用窗口里显示",
+                "Hold to record, release to save into Downloads. It records the remote's mic — the remote only emits audio while the mic key is held, so put this on the mic key's long press. Recording state is shown only in this window"),
+            A::IrBlast => t!(self.0, "按下时让遥控器打一发红外 —— 它自带发射管。红外码粘在下面", "Makes the remote fire an IR code on press — it has a built-in emitter. Paste the code below"),
+            A::VoiceHotkey => t!(self.0,
+                "发一个快捷键去唤起第三方语音输入工具，由它识别并把文字打进当前焦点。短按 = 敲一下，长按 = 按住不放",
+                "Sends a hotkey to a third-party voice tool, which recognizes speech and types the text. Short press = tap, long press = hold"),
+            A::SwitchProfile => t!(self.0,
+                "按下切换到另一套按键方案（像自制键盘切 layer）。可选「下一个 / 上一个」循环，或指定某套方案。配了它，菜单栏图标右侧会显示当前方案名。",
+                "Switches to another key profile on press (like a keyboard layer). Cycle next / previous, or pick a specific profile. Once configured, the menu bar icon shows the current profile name."),
+        }
+    }
+    pub fn ir_lib_buttons(&self, category: &str, n: usize) -> String {
+        t!(self.0, format!("{category} · {n} 键"), format!("{category} · {n} buttons"))
+    }
+    pub fn config_backup_failed(&self, e: &str) -> String {
+        t!(self.0, format!("备份当前配置失败：{e}"), format!("Couldn't back up the current config: {e}"))
+    }
+    pub fn config_write_failed(&self, e: &str) -> String {
+        t!(self.0, format!("写入配置失败：{e}"), format!("Couldn't write the config: {e}"))
+    }
+    pub fn toast_http_num_invalid(&self) -> &'static str {
+        t!(self.0, "重试次数和超时要填非负整数", "Retries and timeout must be non-negative integers")
+    }
+    pub fn stats_no_recent(&self) -> &'static str {
+        t!(self.0, "最近还没有按天的记录", "No daily activity recorded yet")
     }
     pub fn menu_quit(&self) -> &'static str { t!(self.0, "退出 FireVibe", "Quit FireVibe") }
     // 悬浮电平条 HUD
@@ -215,6 +280,18 @@ impl L {
     // 方案
     pub fn profile(&self) -> &'static str { t!(self.0, "方案", "PROFILE") }
     pub fn new_profile(&self) -> &'static str { t!(self.0, "新建方案", "New profile") }
+    pub fn dup_profile(&self) -> &'static str { t!(self.0, "复制当前方案", "Duplicate profile") }
+    pub fn delete_profile(&self) -> &'static str { t!(self.0, "删除当前方案", "Delete profile") }
+    pub fn new_profile_name(&self, n: usize) -> String { t!(self.0, format!("方案 {n}"), format!("Profile {n}")) }
+    pub fn dup_profile_name(&self, base: &str) -> String { t!(self.0, format!("{base} 副本"), format!("{base} copy")) }
+    pub fn toast_last_profile(&self) -> &'static str { t!(self.0, "至少要保留一套方案", "Keep at least one profile") }
+    pub fn toast_profile_deleted(&self, name: &str) -> String { t!(self.0, format!("已删除方案「{name}」"), format!("Deleted profile “{name}”")) }
+    pub fn toast_profile_duplicated(&self, name: &str) -> String { t!(self.0, format!("已复制为「{name}」"), format!("Duplicated as “{name}”")) }
+    pub fn toast_profile_name_taken(&self) -> &'static str { t!(self.0, "已经有同名方案了", "A profile with that name already exists") }
+    pub fn toast_manual_disconnected(&self) -> &'static str { t!(self.0, "已断开。点「连接」重新连上", "Disconnected. Tap Connect to reconnect") }
+    pub fn toast_reprobe_later(&self) -> &'static str { t!(self.0, "遥控器现在不在线，下次连上时会重新判定", "Remote is offline now; it will be re-detected on next connect") }
+    pub fn toast_reprobe_started(&self) -> &'static str { t!(self.0, "正在重新判定麦克风类型", "Re-detecting microphone type") }
+    pub fn toast_dictation_prefix(&self) -> &'static str { t!(self.0, "听写：", "Dictation: ") }
     pub fn profile_meta(&self, keys: usize, profiles: usize) -> String {
         t!(
             self.0,

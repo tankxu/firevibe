@@ -94,6 +94,38 @@ pub enum Screen {
 
 /// 编辑弹窗的临时状态。保存时才写回配置。
 /// 为什么要（重）起 HID 连接 —— 决定成功/失败各自怎么提示
+/// 收到的终止信号（0 = 没有）。处理器只写它，收尾由 `firevibe-term` 线程做。
+static TERM_SIG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 给信号收尾线程用的 Runtime 句柄（`FireVibe::new` 里设）。
+static SIG_RT: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
+
+/// 顶部应用菜单（只有「退出」）。切语言时也要重设，不然停在启动时的语言。
+fn set_app_menus(l: i18n::L, cx: &mut App) {
+    cx.set_menus(vec![Menu {
+        name: "FireVibe".into(),
+        items: vec![MenuItem::action(l.menu_quit(), Quit)],
+    }]);
+}
+
+/// 收后台线程经 channel 回来的结果。`Err(Disconnected)`（线程 panic 了）时把 receiver 丢掉
+/// 并打一行日志 —— 只认 `Ok` 的话 receiver 永远停在 `Some`，之后再也不会重新发起
+/// （`voice_rx` 那次修的就是这类闩锁，这里把同样的处理推广到所有通道）。
+fn poll_rx<T>(slot: &mut Option<std::sync::mpsc::Receiver<T>>, what: &str) -> Option<T> {
+    let rx = slot.as_ref()?;
+    match rx.try_recv() {
+        Ok(v) => {
+            *slot = None;
+            Some(v)
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            eprintln!("[ui] {what}的后台线程异常退出，丢弃本次结果");
+            *slot = None;
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum StartWhy {
     /// 后台每 2 秒自动重试
@@ -104,6 +136,8 @@ pub enum StartWhy {
     Pair,
     /// 错误栏里点了「重试」
     Retry,
+    /// 设置里点了麦克风类型「自动」—— 只是想重探，失败不该变成常驻错误条
+    Reprobe,
 }
 
 pub struct EditState {
@@ -249,6 +283,12 @@ pub struct FireVibe {
     /// 既是白烧 CPU，也是在反复走 hidapi 的枚举路径（那条路上趴过一个 PAC 崩溃，
     /// 见 device::hid_api）。连上就清零。
     retry_fails: u32,
+    /// 用户点了「断开」—— 抑制自动重连，直到他再点「连接」/「重试」/配对。
+    /// 没有这个标志的话，断开按钮形同虚设：300ms～5s 内自动重连又把它抓回来。
+    manual_off: bool,
+    /// `Event::Connected` 上一次因 `touch_device` 落盘的时刻。仿品几秒就断一次、
+    /// 按键即重连，每次都 fsync+rename 一遍配置纯属磨盘；10 分钟一次足够。
+    touch_saved_at: Option<Instant>,
     /// 听写时屏幕底部那条悬浮电平窗
     hud: Option<gpui::WindowHandle<hud::Hud>>,
     pub update: UpdateStatus,
@@ -293,6 +333,7 @@ impl FireVibe {
         let stt_locales = firevibe_core::stt::supported_locales();
         let (rt, rx) = Runtime::new(cfg);
         let rt = Arc::new(rt);
+        let _ = SIG_RT.set(rt.clone()); // 信号收尾线程用它跑完整的 stop()
         // 自测钩子：FIREVIBE_REC_TEST=<延迟秒>,<时长秒> —— 到点自己录一段再停
         if let Ok(v) = std::env::var("FIREVIBE_REC_TEST") {
             let mut it = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok());
@@ -509,6 +550,8 @@ impl FireVibe {
             last_conn_at: None,
             sleep_hold_until: None,
             retry_fails: 0,
+            manual_off: false,
+            touch_saved_at: None,
             hud: None,
             update: UpdateStatus::Idle,
             update_rx: None,
@@ -885,8 +928,10 @@ impl FireVibe {
             (1500u64 << self.retry_fails.min(2)).min(5000)
         };
         let holding = self.sleep_hold_until.is_some_and(|t| Instant::now() < t);
-        let auto_retry =
-            !holding && !self.connected() && self.hid_try_at.elapsed() > Duration::from_millis(gap);
+        let auto_retry = !holding
+            && !self.manual_off
+            && !self.connected()
+            && self.hid_try_at.elapsed() > Duration::from_millis(gap);
         if !self.started || (want_retry && auto_retry) {
             let first = !self.started;
             self.started = true;
@@ -1025,21 +1070,20 @@ impl FireVibe {
             });
         }
         // 配对弹窗的设备扫描结果
-        if let Some(rx) = &self.pair_rx {
-            if let Ok(devs) = rx.try_recv() {
-                self.pair_devices = Some(devs);
-                self.pair_rx = None;
-            }
+        if let Some(devs) = poll_rx(&mut self.pair_rx, "配对扫描") {
+            self.pair_devices = Some(devs);
         }
         // 虚拟声卡状态：cpal 枚举 CoreAudio 是同步阻塞且会跑 run loop 的，
         // 丢后台线程，结果走 channel 回来
-        if let Some(rx) = &self.loopback_rx {
-            if let Ok(st) = rx.try_recv() {
+        if self.loopback_rx.is_some() {
+            if let Some(st) = poll_rx(&mut self.loopback_rx, "虚拟声卡状态") {
                 if st.is_ready() != self.loopback.is_ready() {
                     eprintln!("[firevibe] 虚拟声卡状态 -> {st:?}");
                 }
                 self.loopback = st;
-                self.loopback_rx = None;
+                self.loopback_at = Instant::now();
+            } else if self.loopback_rx.is_none() {
+                // 后台线程异常退出：别让它永远停在「查询中」，下一轮重新查
                 self.loopback_at = Instant::now();
             }
         } else if self.loopback_at.elapsed() > loopback_poll_every(self.loopback.is_ready()) {
@@ -1070,18 +1114,20 @@ impl FireVibe {
             );
         }
         // 更新检查结果
-        if let Some(rx) = &self.update_rx {
-            if let Ok(st) = rx.try_recv() {
+        if self.update_rx.is_some() {
+            if let Some(st) = poll_rx(&mut self.update_rx, "更新检查") {
                 self.update = st;
-                self.update_rx = None;
+            } else if self.update_rx.is_none() && matches!(self.update, UpdateStatus::Checking) {
+                self.update = UpdateStatus::Idle; // 线程挂了：别永远「检查中」
             }
         }
         // 音频设备同样丢后台线程 —— CoreAudio 调用会跑 run loop
-        if let Some(rx) = &self.audio_rx {
-            if let Ok((cur, list)) = rx.try_recv() {
+        if self.audio_rx.is_some() {
+            if let Some((cur, list)) = poll_rx(&mut self.audio_rx, "音频设备列表") {
                 self.audio_cur = cur;
                 self.audio_list = list;
-                self.audio_rx = None;
+            }
+            if self.audio_rx.is_none() {
                 self.audio_at = Instant::now();
             }
         } else if self.audio_at.elapsed() > Duration::from_secs(2) {
@@ -1104,11 +1150,19 @@ impl FireVibe {
                     // 电量按连上的这台设备的名字读 —— 换了遥控器要跟着换目标，
                     // 否则一直读不到、界面显示上一台的陈旧电量
                     firevibe_core::battery::set_target(&product);
-                    // 连上就刷一次「最后见到」：还没读到电量的设备也要能正确排序
+                    // 连上就刷一次「最后见到」：还没读到电量的设备也要能正确排序。
+                    // 内存里每次都更新；落盘 10 分钟一次（仿品几秒断一次、按键即重连，
+                    // 每次 fsync+rename 一遍配置纯属磨盘；按键统计那条路 10 秒内也会带上）。
                     {
                         let mut g = self.rt.cfg.write();
                         g.stats.touch_device(&serial, &product);
-                        let _ = g.save();
+                        let due = self
+                            .touch_saved_at
+                            .map_or(true, |t| t.elapsed() > Duration::from_secs(600));
+                        if due {
+                            let _ = g.save();
+                            self.touch_saved_at = Some(Instant::now());
+                        }
                     }
                     self.serial = serial;
                     self.product = product;
@@ -1137,7 +1191,8 @@ impl FireVibe {
                 Event::Log(s) => {
                     if let Some(t) = s.strip_prefix("听写（").and_then(|r| r.split_once("）：")) {
                         self.last_stt = Some(t.1.to_string());
-                        self.toast(format!("听写：{}", t.1));
+                        let pre = self.l().toast_dictation_prefix();
+                        self.toast(format!("{pre}{}", t.1));
                     } else if s.starts_with("没识别出内容") || s.starts_with("听写失败") {
                         self.last_stt = Some(s.clone());
                         self.toast(s.clone());
@@ -1154,8 +1209,12 @@ impl FireVibe {
                         // 之前进了 err 常驻条、还套着「遥控器打不开」的标题 —— 张冠李戴。
                         // 用 toast 一闪而过就行。
                         self.toast(s);
-                    } else if s.contains("失败") || s.contains("error") {
-                        self.err = Some(s);
+                    } else if !s.trim().is_empty() {
+                        // 其余的 Log 全是**动作结果 / 状态通知**（打字失败、命令退出码、
+                        // 打开应用失败、开麦模型判定、找不到 irblast……），不是连接坏了。
+                        // 以前含「失败」的进常驻错误条还顶着「遥控器打不开」的标题，
+                        // 不含的则被静默吞掉 —— 两边都错。统一 toast 一闪而过。
+                        self.toast(s);
                     }
                 }
                 _ => {}
@@ -1179,6 +1238,14 @@ impl FireVibe {
 
     pub fn battery(&self) -> i32 {
         self.rt.status.battery.load(Ordering::Relaxed)
+    }
+
+    /// 语言切换后把**进程里所有**按语言生成的文案刷一遍：顶部菜单、菜单栏状态项。
+    /// 界面本体每帧按 `settings.lang` 重画，不用管。
+    pub fn apply_lang(&self, cx: &mut App) {
+        let l = self.l();
+        set_app_menus(l, cx);
+        firevibe_core::tray::set_labels(l.tray_show(), l.tray_quit(), l.tray_profiles());
     }
 
     pub fn save(&self) {
@@ -1431,7 +1498,12 @@ impl FireVibe {
                         ghost_btn("conn", if on { l.disconnect() } else { l.connect() }).on_click(
                             cx.listener(|this, _, _, cx| {
                                 if this.connected() {
-                                    this.rt.stop();
+                                    // 只停 HID 读线程：别走完整 stop()，那会清硬件层映射、拆语音链路，
+                                    // 等下一次「连接」又得全部重建。设置 manual_off 让自动重连停手。
+                                    this.rt.stop_light();
+                                    this.manual_off = true;
+                                    let m = this.l().toast_manual_disconnected();
+                                    this.toast(m);
                                 } else {
                                     this.start_runtime(StartWhy::Manual);
                                 }
@@ -1846,6 +1918,11 @@ impl FireVibe {
 
     // pub：设置页点「自动」要靠它当场重探一次开麦模型
     pub fn start_runtime(&mut self, why: StartWhy) {
+        // 任何不是后台自动重连的入口（点连接 / 重试 / 配对 / 重探）都表示用户想连 ——
+        // 解除「手动断开」的抑制
+        if !matches!(why, StartWhy::Auto) {
+            self.manual_off = false;
+        }
         if self.start_rx.is_some() {
             return; // 已经有一次在路上，别叠
         }
@@ -1864,7 +1941,16 @@ impl FireVibe {
     fn poll_runtime_start(&mut self) {
         let Some((why, rx)) = &self.start_rx else { return };
         let why = *why;
-        let Ok(res) = rx.try_recv() else { return };
+        // ⚠️ 不能只认 Ok：后台 `rt.start()` 线程若 panic，通道会 Disconnected，
+        // 只认 Ok 的话 `start_rx` 永远停在 Some、之后再也不会重连（和 voice_rx 那次是同一类闩锁）。
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                eprintln!("[ui] 起连接的后台线程异常退出，当作一次失败重试");
+                Err("HID_ERROR 起连接的线程异常退出".into())
+            }
+        };
         self.start_rx = None;
         match res {
             Ok(_) => {
@@ -1878,6 +1964,12 @@ impl FireVibe {
                 StartWhy::Auto | StartWhy::Manual => {
                     self.err = None;
                     self.err_sticky = false;
+                }
+                StartWhy::Reprobe => {
+                    self.err = None;
+                    self.err_sticky = false;
+                    let m = self.l().toast_reprobe_started();
+                    self.toast(m);
                 }
                 StartWhy::Pair => {
                     self.err = None;
@@ -1904,6 +1996,15 @@ impl FireVibe {
                 StartWhy::Manual | StartWhy::Retry => {
                     self.err = Some(m);
                     self.err_sticky = true;
+                }
+                // 只是点了个单选项：遥控器睡着就 toast 一句，别弹常驻错误条
+                StartWhy::Reprobe => {
+                    if m.starts_with("HID_NOT_FOUND") {
+                        let t = self.l().toast_reprobe_later();
+                        self.toast(t);
+                    } else if !self.err_sticky {
+                        self.err = Some(m);
+                    }
                 }
                 StartWhy::Pair => {
                     if !m.starts_with("HID_NOT_FOUND") {
@@ -1943,6 +2044,10 @@ impl FireVibe {
         self.pair_rx = None;
         self.err = None;
         self.err_sticky = false;
+        // 新遥控器按「首连」节奏追（300ms）：mic_model 刚清成 Unknown，不走 PTT 的快连，
+        // 不复位的话会沿用上一台的 1.5→5s 退避 —— 仿品按一下只醒 ~3 秒，很可能一直抓不住
+        self.hid_ever_up = false;
+        self.retry_fails = 0;
         // 停掉旧连接再按新 ID 连 —— 必须走后台线程，见 start_runtime 上的说明
         self.start_runtime(StartWhy::Pair);
         cx.notify();
@@ -2560,12 +2665,81 @@ impl FireVibe {
                         .child(div().text_color(c(INK3)).child(icon("plus", 13.)))
                         .child(SharedString::from(l.new_profile()))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let l = this.l();
                             let mut g = this.rt.cfg.write();
-                            let n = g.profiles.len() + 1;
-                            g.add_profile(format!("方案 {n}"));
-                            g.active = g.profiles.len() - 1;
+                            // 删过方案后 len+1 可能和现有的撞名，找第一个不重复的编号
+                            let name = (g.profiles.len() + 1..)
+                                .map(|n| l.new_profile_name(n))
+                                .find(|n| !g.profiles.iter().any(|p| &p.name == n))
+                                .unwrap();
+                            g.add_profile(name); // add_profile 已把 active 指到新项
                             drop(g);
                             this.save();
+                            this.profile_open = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("prof-dup")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .text_size(px(12.5))
+                        .text_color(c(INK))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(MENU_HOVER)))
+                        .child(div().text_color(c(INK3)).child(icon("copy", 13.)))
+                        .child(SharedString::from(l.dup_profile()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let l = this.l();
+                            let name = {
+                                let mut g = this.rt.cfg.write();
+                                let i = g.active;
+                                let base = l.dup_profile_name(g.profile_name());
+                                let name = g.unique_profile_name(&base);
+                                g.duplicate_profile(i, name.clone());
+                                name
+                            };
+                            this.save();
+                            this.toast(l.toast_profile_duplicated(&name));
+                            this.profile_open = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("prof-del")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .text_size(px(12.5))
+                        .text_color(c(INK))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(MENU_HOVER)))
+                        .child(div().text_color(c(INK3)).child(icon("delete", 13.)))
+                        .child(SharedString::from(l.delete_profile()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let l = this.l();
+                            let (removed, name) = {
+                                let mut g = this.rt.cfg.write();
+                                let i = g.active;
+                                let name = g.profile_name().to_string();
+                                (g.remove_profile(i), name)
+                            };
+                            if removed {
+                                this.save(); // 顺带重下硬件映射 + 刷 tray
+                                firevibe_core::config::bump_profile_gen();
+                                this.toast(l.toast_profile_deleted(&name));
+                            } else {
+                                this.toast(l.toast_last_profile());
+                            }
                             this.profile_open = false;
                             cx.notify();
                         })),
@@ -2691,8 +2865,17 @@ impl FireVibe {
             self.toast(self.l().toast_name_empty());
             return;
         }
-        self.rt.cfg.write().profile_mut().name = name;
+        let ok = {
+            let mut g = self.rt.cfg.write();
+            let i = g.active;
+            g.rename_profile(i, &name)
+        };
+        if !ok {
+            self.toast(self.l().toast_profile_name_taken());
+            return;
+        }
         self.save();
+        firevibe_core::config::bump_profile_gen();
         self.renaming = None;
         cx.notify();
     }
@@ -3107,10 +3290,7 @@ impl FireVibe {
                             )
                             .child(icon_btn_sm("vt-x", "close").on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    if this.testing {
-                                        this.rt.set_talking(false);
-                                        this.testing = false;
-                                    }
+                                    this.stop_testing(cx); // 按住送流和按住听写都收掉
                                     this.voice_test = false;
                                     cx.notify();
                                 },
@@ -3416,9 +3596,8 @@ impl Render for FireVibe {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut dirty = this.mouse_down.take().is_some();
-                    if this.testing {
-                        this.rt.set_talking(false);
-                        this.testing = false;
+                    if this.testing || this.dictating {
+                        this.stop_testing(cx);
                         dirty = true;
                     }
                     if dirty {
@@ -3507,15 +3686,38 @@ fn main() {
     // 麦克风键会一直是右⌥：app 明明没开，按一下第三方语音工具照样被唤起，
     // 而没人往虚拟声卡里灌音频、也没人切默认输入，于是「能触发、但没有声音」。
     // SIGKILL 拦不住，但那三个能拦。
+    //
+    // ⚠️ 处理器里**只写一个原子量**：`hidremap::clear()` 要起子进程、分配内存、拿 stdio 锁，
+    // 都不是 async-signal-safe 的 —— 信号恰好落在持有分配器锁时会死锁而不是退出。
+    // 真正的收尾交给一条专门的线程：它看到标志就跑完整的 `Runtime::stop()`
+    //（清映射、还原默认输入、关麦、拆 sink），再退出。
     #[cfg(unix)]
     unsafe {
         extern "C" fn on_term(sig: i32) {
-            firevibe_core::hidremap::clear();
-            std::process::exit(128 + sig);
+            TERM_SIG.store(sig, std::sync::atomic::Ordering::SeqCst);
         }
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(sig, on_term as libc::sighandler_t);
+            libc::signal(sig, on_term as *const () as libc::sighandler_t);
         }
+        std::thread::Builder::new()
+            .name("firevibe-term".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let sig = TERM_SIG.load(std::sync::atomic::Ordering::SeqCst);
+                if sig != 0 {
+                    match SIG_RT.get() {
+                        Some(rt) => rt.stop(),
+                        None => firevibe_core::hidremap::clear(),
+                    }
+                    std::process::exit(128 + sig);
+                }
+            })
+            .ok();
+    }
+    // 「开机启动」的 plist 里写死的是启用那一刻的 exe 路径：app 挪过位置 / 升级后登录时
+    // 会静默起不来，而开关看着还是开的。启动时对一下，不一致就重写。
+    if firevibe_core::autostart::refresh_if_stale() {
+        eprintln!("[firevibe] 开机启动项指向的路径已过期，已重写");
     }
     let app = Application::new().with_assets(assets::Assets);
     // 从 Finder 再次打开应用时重新唤出窗口，并恢复普通应用的 Dock 图标。
@@ -3537,11 +3739,8 @@ fn main() {
         // 结果 app 彻底退不掉。这里补一个 FireVibe 菜单，含「退出」并绑 Cmd-Q。
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
-        let ml = i18n::L(firevibe_core::config::Config::load().settings.lang);
-        cx.set_menus(vec![Menu {
-            name: "FireVibe".into(),
-            items: vec![MenuItem::action(ml.menu_quit(), Quit)],
-        }]);
+        let boot_lang = firevibe_core::config::Config::load().settings.lang;
+        set_app_menus(i18n::L(boot_lang), cx);
 
         gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
         // 输入框聚焦时的边框走 theme.ring，默认是近黑色，一圈粗黑边太重。
@@ -3606,7 +3805,7 @@ fn main() {
         .unwrap();
         cx.activate(true);
         // 右上角菜单栏状态项（图标 + 显示/退出菜单）—— 关窗隐藏后也能从这里操作
-        let tl = i18n::L(firevibe_core::config::Config::load().settings.lang);
+        let tl = i18n::L(boot_lang);
         firevibe_core::tray::install(
             include_bytes!("../assets/tray/tray@2x.png"),
             tl.tray_show(),

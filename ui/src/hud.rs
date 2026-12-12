@@ -7,7 +7,7 @@ use crate::theme::*;
 use crate::widget::*;
 use firevibe_core::runtime::Runtime;
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, SharedString, Window, WindowBounds,
+    div, prelude::*, px, size, App, Bounds, Context, SharedString, Window, WindowBounds,
     WindowHandle, WindowKind, WindowOptions,
 };
 use std::sync::Arc;
@@ -118,6 +118,3 @@ pub fn open(rt: Arc<Runtime>, cx: &mut App) -> Option<WindowHandle<Hud>> {
 pub fn close(h: &WindowHandle<Hud>, cx: &mut App) {
     let _ = h.update(cx, |_, window, _| window.remove_window());
 }
-
-/// 让编译器知道 Entity<Hud> 是被用到的
-pub type HudEntity = Entity<Hud>;
