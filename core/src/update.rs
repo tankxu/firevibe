@@ -61,11 +61,14 @@ struct Manifest {
     notes: String,
 }
 
-/// 比较语义化版本，只看 major.minor.patch，非数字段忽略
+/// 比较语义化版本，只看 major.minor.patch。
+/// 先把 `-`/`+` 后面的预发布/构建后缀整段砍掉再按 `.` 拆 —— 以前是把 `-` 也当分隔符，
+/// 于是 `0.3-rc.1` 被读成 `[0,3,1]`、`0.2.6-beta.1` 读成 `[0,2,6]`，比错。
 fn newer(remote: &str, local: &str) -> bool {
     let parse = |s: &str| -> Vec<u32> {
-        s.split(['.', '-', '+'])
-            .filter_map(|x| x.parse::<u32>().ok())
+        let core = s.trim().split(['-', '+']).next().unwrap_or("");
+        core.split('.')
+            .map(|x| x.trim().parse::<u32>().unwrap_or(0))
             .take(3)
             .collect()
     };
@@ -165,5 +168,11 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
         assert!(newer("0.2.0-beta", "0.1.9"));
+        // 预发布后缀里的数字不能混进版本段
+        assert!(!newer("0.3-rc.1", "0.3.0"), "0.3-rc.1 就是 0.3.0，不是 0.3.1");
+        assert!(!newer("0.2.6-beta.1", "0.2.6"));
+        assert!(newer("0.2.7-beta.1", "0.2.6"));
+        assert!(!newer("1.0.0+build.5", "1.0.0"));
+        assert!(newer("0.10.0", "0.9.9"));
     }
 }

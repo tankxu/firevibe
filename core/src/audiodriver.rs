@@ -50,7 +50,9 @@ pub fn device_present() -> bool {
 pub fn install() -> Result<()> {
     let src = bundled().ok_or_else(|| anyhow!("应用里没有带驱动（打包时没放进 Resources）"))?;
     let src = src.to_string_lossy().to_string();
-    if src.contains('"') || src.contains('\\') {
+    // 命令里路径是用**单引号**包起来的，所以单引号（卷名 `Tank's SSD` 那种）
+    // 也会把命令截断，一并拒绝；双引号/反斜杠照旧
+    if src.contains('"') || src.contains('\'') || src.contains('\\') {
         return Err(anyhow!("驱动路径里有引号或反斜杠，拒绝执行：{src}"));
     }
     // 先删后拷，避免覆盖到一半的残留；最后重启 coreaudiod 让设备出现

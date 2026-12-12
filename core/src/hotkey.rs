@@ -79,6 +79,11 @@ fn mods_of(flags: u64) -> Vec<String> {
     if flags & FLAG_CTRL != 0 {
         v.push("ctrl".into());
     }
+    // Fn 以前算在 FLAG_ALL 里（按住 Fn 状态机会等），却没输出 —— 录 Fn+F13 这类组合
+    // 会静默丢掉 Fn。inject 的 flags_of 认 "fn"（CGEventFlagSecondaryFn），所以照实给。
+    if flags & FLAG_FN != 0 {
+        v.push("fn".into());
+    }
     v
 }
 

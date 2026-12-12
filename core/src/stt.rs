@@ -37,6 +37,8 @@ impl Recorder {
     }
     pub fn clear(&mut self) {
         self.pcm.clear();
+        // 电平也一起清，不然下一次听写的 HUD 起始电平是上次的残值
+        self.peak = 0.0;
     }
     pub fn push(&mut self, s: &[i16]) {
         // 上限 60 秒，别无限吃内存

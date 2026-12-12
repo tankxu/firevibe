@@ -260,9 +260,12 @@ impl VoiceSink {
                                     idle_since = None;
                                 }
                                 Err(e) => {
-                                    // 开不起来就置 dead，让上层那条重建路径接手
+                                    // 开不起来就置 dead，让上层那条重建路径接手。
+                                    // 然后**退出线程** —— 以前这里不退，于是每 10ms 重试一次
+                                    // 并打一行日志，直到 UI 那边几秒后把 sink 换掉。
                                     eprintln!("[voice] 按需开输出流失败: {e}");
                                     sh.dead.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                             },
                             (true, true) => idle_since = None,
@@ -303,7 +306,16 @@ impl VoiceSink {
     }
 
     pub fn set_passing(&self, b: bool) {
-        self.sh.passing.store(b, Ordering::Relaxed);
+        let was = self.sh.passing.swap(b, Ordering::Relaxed);
+        if was && !b {
+            // 会话结束：清掉重采样的「上一个采样」和电平。
+            // 不清的话下一次开闸第一帧会从上一会话的最后一个采样插值过去（起始爆点），
+            // HUD 的电平也会停在上次的读数直到新音频到来。
+            *self.rs_have.lock() = false;
+            *self.rs_prev.lock() = 0.0;
+            *self.rs_pos.lock() = 0.0;
+            self.sh.level.store(f32_to_bits(0.0), Ordering::Relaxed);
+        }
     }
     pub fn passing(&self) -> bool {
         self.sh.passing.load(Ordering::Relaxed)
@@ -420,15 +432,6 @@ impl LoopbackStatus {
             LoopbackStatus::Ready { name } => format!("{name} 就绪"),
             LoopbackStatus::InstalledNotLoaded => "驱动已装，音频服务未加载".into(),
             LoopbackStatus::Missing => "未安装".into(),
-        }
-    }
-    pub fn hint(&self) -> &'static str {
-        match self {
-            LoopbackStatus::Unknown | LoopbackStatus::Ready { .. } => "",
-            LoopbackStatus::InstalledNotLoaded => {
-                "执行 sudo killall coreaudiod 让 CoreAudio 重新加载"
-            }
-            LoopbackStatus::Missing => "执行 brew install blackhole-2ch 安装虚拟声卡",
         }
     }
     pub fn is_ready(&self) -> bool {

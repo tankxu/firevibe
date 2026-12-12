@@ -50,12 +50,13 @@ unsafe extern "C" {
     ) -> CFRunLoopSourceRef;
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-    fn CFRunLoopRun();
+    fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: bool) -> i32;
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRelease(cf: *const c_void);
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFRunLoopDefaultMode: CFStringRef;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -228,6 +229,7 @@ pub fn spawn(
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let rl2 = rl.clone();
     let port_out2 = port_out.clone();
+    let stop2 = stop.clone();
     std::thread::spawn(move || {
         // Ctx 故意泄漏：回调的生命周期跟着 run loop，进程退出才结束
         let ctx = Box::leak(Box::new(Ctx {
@@ -264,7 +266,17 @@ pub fn spawn(
             (src, cur)
         };
         let _ = tx.send(Ok(()));
-        unsafe { CFRunLoopRun() };
+        // ⚠️ 不用一把 `CFRunLoopRun()` 到底：调用方拿到 Tap 后**立刻** stop()（录热键被秒取消）
+        // 的话，`CFRunLoopStop` 会落在还没开始跑的 run loop 上 —— 空操作 —— 线程随后进入
+        // CFRunLoopRun 永不退出，source/port 永不释放。改成分段跑、每段回来看一眼 stop 标志，
+        // 两条路（CFRunLoopStop 唤醒 / 标志）都能让它退出。
+        // kCFRunLoopRunStopped = 2，kCFRunLoopRunFinished = 1（没有 source 了）
+        while !stop2.load(Ordering::Relaxed) {
+            let r = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false) };
+            if r == 1 || r == 2 {
+                break;
+            }
+        }
         // run loop 退出 = 有人调了 stop()。**必须在这儿把 tap 彻底拆出事件链** ——
         // 只停 run loop 的话 port 还挂在 WindowServer 的链头没人服务，整机输入会卡死。
         // （stop() 已经先 disable 过一次，这里是把 port 真正作废并释放。）

@@ -20,13 +20,10 @@ define_class!(
     impl TrayTarget {
         #[unsafe(method(fvShow:))]
         fn fv_show(&self, _sender: Option<&AnyObject>) {
-            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-            let mtm = self.mtm();
-            let app = NSApplication::sharedApplication(mtm);
-            // 从托盘恢复窗口时重新成为普通应用，Dock 图标也跟着回来。
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-            app.unhide(None);
-            app.activate();
+            // 和 Dock reopen 走同一条路：除了 unhide/activate，还要把 HIDDEN 复位 ——
+            // 以前这里漏了复位，于是从菜单栏唤出窗口后 pump 仍按「隐藏」的 300ms 节奏跑，
+            // 界面迟钝；更糟的是闲时断链把窗口当成还收着，用户正看着界面遥控器却被断开。
+            show_from_tray();
         }
 
         #[unsafe(method(fvQuit:))]
@@ -35,7 +32,7 @@ define_class!(
             let mtm = self.mtm();
             let app = NSApplication::sharedApplication(mtm);
             // terminate: 触发 applicationWillTerminate → gpui 跑 on_app_quit（清 hidremap）
-            unsafe { app.terminate(None) };
+            app.terminate(None);
         }
 
         // 菜单里点某个方案 → 切过去。菜单项的 tag 存的是方案下标。
@@ -83,9 +80,25 @@ static IMG_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 #[cfg(target_os = "macos")]
 static CFG: std::sync::OnceLock<std::sync::Arc<parking_lot::RwLock<crate::config::Config>>> =
     std::sync::OnceLock::new();
-/// 「显示窗口 / 退出」两个固定菜单项的文案
+/// 「显示窗口 / 退出 / 方案」三个固定菜单项的文案。
+/// 可重设（RwLock 而不是 OnceLock）：设置里切了语言要跟着变，不然要重开 app 才生效。
 #[cfg(target_os = "macos")]
-static LABELS: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLock::new();
+static LABELS: parking_lot::RwLock<Option<(String, String, String)>> =
+    parking_lot::RwLock::new(None);
+
+/// 重设菜单文案并立刻重建菜单。设置里切换语言时调（主线程）。
+#[cfg(target_os = "macos")]
+pub fn set_labels(show_label: &str, quit_label: &str, profiles_label: &str) {
+    *LABELS.write() = Some((
+        show_label.to_string(),
+        quit_label.to_string(),
+        profiles_label.to_string(),
+    ));
+    rebuild_menu();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_labels(_show_label: &str, _quit_label: &str, _profiles_label: &str) {}
 
 /// 关掉 macOS 的窗口恢复。**必须在 `main()` 最开头调**，见下面为什么。
 ///
@@ -106,12 +119,10 @@ static LABELS: std::sync::OnceLock<(String, String, String)> = std::sync::OnceLo
 /// 放在 `main()` 第一行就赶在读取它之前，**当次启动即生效**。
 #[cfg(target_os = "macos")]
 pub fn disable_window_restore() {
-    unsafe {
-        use objc2_foundation::{ns_string, NSUserDefaults};
-        let d = NSUserDefaults::standardUserDefaults();
-        if !d.boolForKey(ns_string!("ApplePersistenceIgnoreState")) {
-            d.setBool_forKey(true, ns_string!("ApplePersistenceIgnoreState"));
-        }
+    use objc2_foundation::{ns_string, NSUserDefaults};
+    let d = NSUserDefaults::standardUserDefaults();
+    if !d.boolForKey(ns_string!("ApplePersistenceIgnoreState")) {
+        d.setBool_forKey(true, ns_string!("ApplePersistenceIgnoreState"));
     }
 }
 
@@ -130,14 +141,14 @@ pub fn install(icon_png: &[u8], show_label: &str, quit_label: &str, profiles_lab
         eprintln!("[tray] 不在主线程，跳过");
         return;
     };
-    let _ = LABELS.set((
+    *LABELS.write() = Some((
         show_label.to_string(),
         quit_label.to_string(),
         profiles_label.to_string(),
     ));
 
     let bar = NSStatusBar::systemStatusBar();
-    let item = unsafe { bar.statusItemWithLength(NSVariableStatusItemLength) };
+    let item = bar.statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
         // 自绘的遥控器剪影模板图（内嵌 PNG，见 ui/assets/tray）。setTemplate(true)
         // 让 macOS 按菜单栏深浅色自动着色。18pt 高、宽按原图比例（遥控器高瘦形）。
@@ -206,8 +217,8 @@ fn rebuild_menu() {
         None => (Vec::new(), 0, false),
     };
     let (show_label, quit_label, profiles_label) = LABELS
-        .get()
-        .cloned()
+        .read()
+        .clone()
         .unwrap_or_else(|| ("显示窗口".into(), "退出".into(), "方案".into()));
 
     // 图标右侧的方案名：只有配了「切换方案」动作才显示（需求如此）

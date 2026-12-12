@@ -25,9 +25,14 @@ pub struct Rec {
 }
 
 impl Rec {
-    /// 建文件、写占位头。`rate` 用遥控器的采样率（16k）。
+    /// 建文件、写占位头。`rate` 用遥控器的采样率（16k）。文件落在「下载」。
     pub fn start(rate: u32) -> Result<Self> {
-        let path = out_path(&stamp_now());
+        Self::start_in(&downloads_dir(), rate)
+    }
+
+    /// 同上，但指定目录（测试用临时目录，别往用户的「下载」里写垃圾）
+    pub fn start_in(dir: &std::path::Path, rate: u32) -> Result<Self> {
+        let path = dir.join(file_name(&stamp_now()));
         let mut f =
             File::create(&path).with_context(|| format!("建文件失败 {}", path.display()))?;
         f.write_all(&wav_header(rate))?;
@@ -102,12 +107,22 @@ impl Rec {
     }
 }
 
-/// 「下载」目录 + 带时间戳的文件名
-fn out_path(stamp: &str) -> PathBuf {
+/// 「下载」目录
+fn downloads_dir() -> PathBuf {
     dirs::home_dir()
         .map(|h| h.join("Downloads"))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(format!("FireVibe 录音 {stamp}.wav"))
+}
+
+/// 带时间戳的文件名
+fn file_name(stamp: &str) -> String {
+    format!("FireVibe 录音 {stamp}.wav")
+}
+
+/// 「下载」目录 + 带时间戳的文件名（现在只有测试在用，正式路径走 `start_in`）
+#[cfg(test)]
+fn out_path(stamp: &str) -> PathBuf {
+    downloads_dir().join(file_name(stamp))
 }
 
 /// `2026-08-23 01-23-45`（本地时区）。自己算，不引日期库。
@@ -121,9 +136,11 @@ fn stamp_now() -> String {
 }
 
 /// 本地时区相对 UTC 的偏移（秒）。用 libc 的 localtime 拿，省得自己查 tz 库。
+/// ⚠️ 要按**现在**这个时刻问，不能传 0（1970-01-01）—— 那拿到的是 1970 年 1 月的
+/// 偏移，不含当前的夏令时，有夏令时的地区文件名会差一小时。
 fn local_offset_secs() -> i64 {
     unsafe {
-        let t: libc::time_t = 0;
+        let t: libc::time_t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
         tm.tm_gmtoff as i64
@@ -209,7 +226,8 @@ mod tests {
 
     #[test]
     fn writes_and_finalizes() {
-        let mut r = Rec::start(16_000).expect("建文件");
+        // 用临时目录：别往用户的「下载」里写测试垃圾（沙箱里也写不了）
+        let mut r = Rec::start_in(&std::env::temp_dir(), 16_000).expect("建文件");
         let p = r.path().to_path_buf();
         r.push(&[0i16; 1600]); // 0.1 秒
         r.push(&[16_000i16; 1600]);

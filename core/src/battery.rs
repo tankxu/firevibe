@@ -191,7 +191,6 @@ pub fn spawn_tracker(every_secs: u64, should_read: Box<dyn Fn() -> bool + Send>)
                     }
                 }
             }
-            let mut seen_gen = u64::MAX; // 首轮必读
             loop {
                 let g = GEN.load(Ordering::Relaxed);
                 let want = TARGET.lock().ok().map(|t| t.clone()).unwrap_or_default();
@@ -202,12 +201,11 @@ pub fn spawn_tracker(every_secs: u64, should_read: Box<dyn Fn() -> bool + Send>)
                         eprintln!("[batt] 没读到（找 {want}）");
                     }
                 }
-                seen_gen = g;
                 // 分片睡：目标一变（GEN 变了）立刻醒来重读，不用等满一个周期
                 let total = every_secs.max(60);
                 for _ in 0..total {
                     std::thread::sleep(std::time::Duration::from_secs(1));
-                    if GEN.load(Ordering::Relaxed) != seen_gen {
+                    if GEN.load(Ordering::Relaxed) != g {
                         break;
                     }
                 }
