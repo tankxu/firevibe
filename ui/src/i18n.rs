@@ -379,8 +379,8 @@ impl L {
     pub fn idle_sleep_hint(&self) -> &'static str {
         t!(
             self.0,
-            "窗口收起后这么久没按键，就断开蓝牙链路让遥控器真正休眠、不再耗电。按任意键唤醒 —— 唤醒的那一下只叫醒它，不触发动作",
-            "After this long with no button press (window tucked away), drop the Bluetooth link so the remote really sleeps instead of draining. Any key wakes it — that press only wakes it, it triggers nothing"
+            "窗口不在最前面之后、这么久没按键，就断开蓝牙链路让遥控器真正休眠、不再耗电。按任意键唤醒 —— 唤醒的那一下只叫醒它，不触发动作",
+            "Once the window is no longer in front, after this long with no button press, drop the Bluetooth link so the remote really sleeps instead of draining. Any key wakes it — that press only wakes it, it triggers nothing"
         )
     }
     pub fn idle_sleep_off(&self) -> &'static str { t!(self.0, "不休眠", "Never") }

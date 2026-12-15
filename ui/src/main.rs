@@ -279,6 +279,8 @@ pub struct FireVibe {
     /// 主动断链期间抑制自动重连：断链要等 helper 最多 20 秒，这期间别让重连
     /// 把刚放手的设备又抓回来。
     sleep_hold_until: Option<Instant>,
+    /// 主窗口离开最前面的时刻；闲时断链的倒计时起点之一（在最前面时为 None）
+    bg_since: Option<Instant>,
     /// 连续几次自动重连没成功。用来退避：遥控器可能整晚不在，1.5 秒一次地枚举
     /// 既是白烧 CPU，也是在反复走 hidapi 的枚举路径（那条路上趴过一个 PAC 崩溃，
     /// 见 device::hid_api）。连上就清零。
@@ -549,6 +551,7 @@ impl FireVibe {
             hid_ever_up: false,
             last_conn_at: None,
             sleep_hold_until: None,
+            bg_since: None,
             retry_fails: 0,
             manual_off: false,
             touch_saved_at: None,
@@ -1857,6 +1860,7 @@ impl FireVibe {
     ///
     /// 几条守则（都踩过）：
     /// - **只在窗口缩起来时计时**：界面开着多半正在调按键，断掉会让「测试」白失败一次
+    /// - **窗口在最前面时不计时**（`tray::is_in_front()`），离开最前面那一刻开始倒计时
     /// - **正在说话/送流时绝不断**
     /// - **PTT（仿品）不用管**：它自己 8 秒没按键就断链省电
     /// - 断链要等 helper 最多 20 秒，**绝不能在 UI 线程调**
@@ -1873,9 +1877,13 @@ impl FireVibe {
         if mins == 0 || !self.connected() {
             return;
         }
-        if !firevibe_core::tray::is_hidden() {
+        // 用户定的规则：窗口**不在最前面**就开始倒计时，回到最前面就停表（而不是
+        // 「点过红叉」才算）。倒计时起点取「离开最前面 / 最后一次按键 / 连上」里最晚的那个。
+        if firevibe_core::tray::is_in_front() {
+            self.bg_since = None;
             return;
         }
+        let bg_since = *self.bg_since.get_or_insert_with(Instant::now);
         if self.rt.status.mic_on.load(Ordering::Relaxed) {
             return;
         }
@@ -1883,12 +1891,12 @@ impl FireVibe {
             return;
         }
         let last_key = *self.rt.last_hid_key.lock();
-        let idle = match (last_key, self.last_conn_at) {
-            (Some(a), Some(b)) => a.max(b).elapsed(),
-            (Some(a), None) => a.elapsed(),
-            (None, Some(b)) => b.elapsed(),
-            (None, None) => return,
-        };
+        let idle = [last_key, self.last_conn_at, Some(bg_since)]
+            .into_iter()
+            .flatten()
+            .max()
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
         // 排障用：FIREVIBE_IDLE_SEC=<秒> 把阈值改成秒，不然验一次要等半小时
         let thresh = match std::env::var("FIREVIBE_IDLE_SEC").ok().and_then(|v| v.parse::<u64>().ok()) {
             Some(sec) => Duration::from_secs(sec),

@@ -326,6 +326,38 @@ fn set_hidden(v: bool) {
     HIDDEN.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 主窗口现在是不是**在最前面**（用户正对着它）。闲时断链靠它：窗口一离开最前面就开始
+/// 倒计时，回到最前面就停表。
+///
+/// 和 `is_hidden()` 的区别：那个只是「点过红叉」这一个标志。以前闲时断链就看它，于是
+/// 窗口开着、Cmd-H 藏起来、最小化、切到别的 app，全算「在看」，永远不计时
+/// （2026-12-15 用户撞上：装完新版 app 自己弹出窗口，遥控器几小时都不睡）。
+/// 更早它能触发其实是个 bug —— 菜单栏「显示窗口」没复位 HIDDEN，窗口开着也照断。
+/// 用户定的规则：**窗口不在最前面就开始倒计时**。判定问 AppKit：app 没被隐藏、是当前
+/// 活跃 app，且至少有一个**带标题栏**的窗口可见、没最小化。无边框的悬浮电平条不算
+/// （它只在送流时开，送流本来就不睡）。只能在主线程问；别的线程退回 `!is_hidden()`。
+#[cfg(target_os = "macos")]
+pub fn is_in_front() -> bool {
+    if is_hidden() {
+        return false;
+    }
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+    let Some(mtm) = MainThreadMarker::new() else { return true };
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isHidden() || !app.isActive() {
+        return false;
+    }
+    app.windows().iter().any(|w| {
+        w.styleMask().contains(NSWindowStyleMask::Titled) && w.isVisible() && !w.isMiniaturized()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_in_front() -> bool {
+    !is_hidden()
+}
+
 /// 主窗口关闭后进入纯菜单栏模式：进程和状态栏图标继续存在，但不占 Dock。
 /// 从托盘选择“显示窗口”时，`fv_show` 会把 activation policy 恢复为 Regular。
 #[cfg(target_os = "macos")]
