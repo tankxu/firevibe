@@ -890,7 +890,8 @@ not connected），而且**不碰遥控器它就一直断着**，macOS 不会自
 
 - 配置：`Settings.idle_sleep_min`，默认 **30 分钟**，设置页可调（10 分钟一档，0=不休眠）
 - 逻辑：`ui/src/main.rs::poll_idle_sleep()`。触发条件 = **窗口不在最前面**（`tray::is_in_front()`
-  为假：收起 / Cmd-H / 最小化 / 切到别的 app，问 AppKit 的真实状态；用户 2026-12-15 定的规则）
+  为假：收起 / Cmd-H / 最小化 / 切到别的 app / 锁屏 / 显示器睡了，问 AppKit 与 CGSession 的真实状态；
+  用户 2026-12-15 定的规则）
   + 没在送流（`status.mic_on`）+ 距「离开最前面 / 最后一次按键 / 连上」三者最晚者超过阈值。
   **不看 `mic_model`**。
   ❗ 2026-12-15 前它看的是 `is_hidden()`（= 点过红叉这一个标志）：窗口开着就永远不计时。

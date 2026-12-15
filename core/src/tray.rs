@@ -344,6 +344,11 @@ pub fn is_in_front() -> bool {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSWindowStyleMask};
     let Some(mtm) = MainThreadMarker::new() else { return true };
+    // 锁屏 / 显示器睡了：不管哪个 app 活跃都没人在看（锁屏前要是正好停在我们这，
+    // 不补这条就永远不计时）
+    if screen_is_dark() {
+        return false;
+    }
     let app = NSApplication::sharedApplication(mtm);
     if app.isHidden() || !app.isActive() {
         return false;
@@ -351,6 +356,36 @@ pub fn is_in_front() -> bool {
     app.windows().iter().any(|w| {
         w.styleMask().contains(NSWindowStyleMask::Titled) && w.isVisible() && !w.isMiniaturized()
     })
+}
+
+/// 屏幕锁着，或主显示器睡了。锁屏状态从 `CGSessionCopyCurrentDictionary` 的
+/// `CGSSessionScreenIsLocked` 读（锁屏时为 true；没图形会话时字典为空，当没锁）。
+#[cfg(target_os = "macos")]
+pub fn screen_is_dark() -> bool {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::CFString;
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+    if core_graphics::display::CGDisplay::main().is_asleep() {
+        return true;
+    }
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    if raw.is_null() {
+        return false;
+    }
+    let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+    dict.find(CFString::from_static_string("CGSSessionScreenIsLocked"))
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from)
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn screen_is_dark() -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
