@@ -980,11 +980,11 @@ cargo run --release -p firevibe-core --example micdot -- switch  # 切默认输�
 
 一轮通读全部代码的审查 + 修复，清单和「等你拍板」的事都在那份文档里。几条以后会反复用到的：
 
-- **在 Claude Code 沙箱里构建**：`safe-build` 的 `sandbox-exec` 不能嵌套，直接 `cargo … --offline`
-  即可（沙箱本身只放 crates.io）。gpui 的 metal 着色器要一个 `xcrun` 垫片：把 `metal`/`metallib`
-  指到 `/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-*/Metal.xctoolchain/usr/bin/`，
-  并给 `metal` 加 `-fmodules-cache-path=<可写目录>`（默认缓存在 `/var/folders` 下，沙箱不可写）。
-  垫片不进仓库。磁盘满的时候先删 `target/debug`（1.6G，可重建），用 `cargo check --release` 复用 release 的依赖元数据。
+- **本机只做验证，构建发布全在 GitHub Actions**。Claude Code 内置沙箱已于 2026-12-15 关掉（用户决定：
+  构建都交给 CI 了，沙箱只剩下挡 push/gh 凭据的副作用）。本机跑 cargo **一律 `safe-build cargo …`**
+  （断网 Seatbelt，见上级目录 CLAUDE.md），`check --release --workspace --tests` 和 `test --release`。
+  装 CI 构件用 `scripts/install-ci.sh [run-id]`（下载、校验、本机证书重签、替换 app 与 firectl）。
+  磁盘满的时候先删 `target/debug`（可重建）。旧的「沙箱内 xcrun metal 垫片」办法见 git 历史。
 - **hidremap 现在是合并写**：`apply/clear` 先 `hidutil --get` 读回现有全局映射，只动 Src `0xC00000221` 那条。
   别再写成整体覆盖 —— 那会抹掉用户自己的 Caps→Esc 之类。
 - **所有 `try_recv` 的后台通道都要处理 `Disconnected`**（`ui/src/main.rs::poll_rx`）。线程 panic 后
