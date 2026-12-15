@@ -18,10 +18,12 @@ crates.io 供应链投毒就是从这条路进来的。runner 是一次性干净
 产物不该来自跑过这些代码的开发机。`gh attestation verify <zip> -R tankxu/firevibe` 能验证
 任意一份产物确实由这份公开源码构建而来。
 
-- 日常：改完代码 push，到 Actions 页看结果，要试产物就下 CI 的构件。
+- 日常：改完代码 push，到 Actions 页看结果。要装到本机试：`scripts/install-ci.sh`（不带参数装 main 上
+  最近一次成功的 CI；带 run id 装指定那次）—— 它下载构件、校验哈希、**用本机证书重签**后替换
+  `/Applications/FireVibe.app` 和 `~/.local/bin/firectl`，授权不用重加。需要 `gh` 已登录。
 - 发版：改根 `Cargo.toml` 版本号 → 提交 → `git tag vX.Y.Z && git push --tags`，剩下的 release.yml 做。
-- runner 上没有签名证书，产物是 **ad-hoc 签名**：第一次打开要右键「打开」，`firectl` 每换一个版本
-  都要重新加进「输入监控」。想让它用真证书签，要把开发证书（.p12）和密码放进仓库 Secrets 再在
+- runner 上没有签名证书，产物是 **ad-hoc 签名**：直接装的话第一次打开要右键「打开」，`firectl` 每换一个版本
+  都要重新加进「输入监控」（自己用就走上面的 `install-ci.sh` 重签）。想让它用真证书签，要把开发证书（.p12）和密码放进仓库 Secrets 再在
   工作流里导入 —— 现在没做。
 - 本机要编译验证时，走断网沙箱：`safe-build cargo check --release`（见上级目录 CLAUDE.md）。
 
